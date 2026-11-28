@@ -3,9 +3,9 @@ services:
     image: postgres:15-alpine
     container_name: tracker_postgres
     environment:
-      POSTGRES_DB: price_tracker_db
-      POSTGRES_USER: tracker_user
-      POSTGRES_PASSWORD: tracker_password
+      POSTGRES_DB: "${POSTGRES_DB:?Set POSTGRES_DB for local Compose}"
+      POSTGRES_USER: "${SPRING_DATASOURCE_USERNAME:?Set SPRING_DATASOURCE_USERNAME for local Compose}"
+      POSTGRES_PASSWORD: "${SPRING_DATASOURCE_PASSWORD:?Set SPRING_DATASOURCE_PASSWORD for local Compose}"
     ports:
       - "5433:5432"
     volumes:

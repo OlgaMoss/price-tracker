@@ -35,21 +35,22 @@
 | `steam.parser.app-ids` | В YAML: `220,570,730,1091500,1245620,1174180`; в классе исходно пустой список |
 | `spring.kafka.bootstrap-servers` | `localhost:9092` в обоих сервисах |
 | Порт parser | `8082` |
-| PostgreSQL analytics | `jdbc:postgresql://localhost:5433/price_tracker_db` |
+| Подключение PostgreSQL в analytics | Обязательные переменные `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD` |
 | Порт в YAML analytics | `8081`; наличие настройки не подтверждает HTTP API |
 
 Consumer [ProductPriceConsumer](../analytics-service/src/main/java/io/github/solar/analytics/kafka/ProductPriceConsumer.java)
-использует литералы `raw-prices` и `analytics-group`. Изменение топика только в parser
-не перенастраивает consumer автоматически.
+использует `analytics.kafka.raw-prices-topic` для входного топика (по умолчанию
+`raw-prices`) и `spring.kafka.consumer.group-id` для consumer group (по умолчанию
+`analytics-group`). Изменение топика только в parser не перенастраивает consumer
+автоматически.
 
 ## Локальная инфраструктура
 
 [docker-compose.yml](../docker-compose.yml) описывает только PostgreSQL 15-alpine,
 ZooKeeper и Kafka (Confluent 7.3.0). PostgreSQL опубликован на `5433`, Kafka — на `9092`.
-Java-сервисы в Compose не включены. Конфигурация соответствует запуску Java-сервисов
-на хосте по адресам из YAML, но успешность подключения здесь не проверена.
-
-Compose содержит локальные учётные данные БД и volume `pgdata`.
+Java-сервисы запускаются на хосте. Инструкция для Compose и analytics-service есть
+в [README](../README.md#локальный-запуск-analytics-service).
+Compose берёт локальные параметры PostgreSQL из `.env` и хранит данные в volume `pgdata`.
 Analytics использует `ddl-auto: update`; это не описывает процедуру миграции или восстановления данных.
 
 ## Kubernetes RunOnce

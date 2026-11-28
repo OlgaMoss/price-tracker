@@ -78,3 +78,6 @@ gradle-app.setting
 
 # macOS Finder metadata
 .DS_Store
+
+# Local environment settings
+.env
