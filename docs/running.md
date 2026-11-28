@@ -39,8 +39,10 @@
 | Порт в YAML analytics | `8081`; наличие настройки не подтверждает HTTP API |
 
 Consumer [ProductPriceConsumer](../analytics-service/src/main/java/io/github/solar/analytics/kafka/ProductPriceConsumer.java)
-использует литералы `raw-prices` и `analytics-group`. Изменение топика только в parser
-не перенастраивает consumer автоматически.
+использует `analytics.kafka.raw-prices-topic` для входного топика (по умолчанию
+`raw-prices`) и `spring.kafka.consumer.group-id` для consumer group (по умолчанию
+`analytics-group`). Изменение топика только в parser не перенастраивает consumer
+автоматически.
 
 ## Локальная инфраструктура
 
