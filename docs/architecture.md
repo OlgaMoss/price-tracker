@@ -45,8 +45,14 @@ flowchart LR
 | Обход | [SteamPriceParsingService.parseAndPublishAll](../parser-service/src/main/java/io/github/solar/parser/service/SteamPriceParsingService.java) последовательно обходит настроенные `appIds`, выдерживает задержку между запросами. Пустой результат пропускается; исключение прерывает текущий обход |
 | Маппинг | [SteamPriceMapper.toProductPriceMessage](../parser-service/src/main/java/io/github/solar/parser/mapper/SteamPriceMapper.java) создаёт `steam-{appId}`, название, цену и URL магазина. При `is_free=true` цена `0.00`; платная игра без блока цены пропускается. Иначе используется `BigDecimal.valueOf(finalPrice, 2)` |
 | Публикация | [RawPriceProducer.publish](../parser-service/src/main/java/io/github/solar/parser/kafka/RawPriceProducer.java) вызывает `KafkaTemplate.send(...).get()`. Ключ — `externalId`, топик из `steam.parser.kafka-topic`, по умолчанию `raw-prices` |
-| Потребление | [ProductPriceConsumer.listenProductPrices](../analytics-service/src/main/java/io/github/solar/analytics/kafka/ProductPriceConsumer.java) слушает литерал `raw-prices`, группа `analytics-group`; вызывает `PriceAnalysisService`, оборачивает ошибки в `KafkaMessageProcessingException` |
+| Потребление | [ProductPriceConsumer.listenProductPrices](../analytics-service/src/main/java/io/github/solar/analytics/kafka/ProductPriceConsumer.java) слушает топик из `analytics.kafka.raw-prices-topic` (по умолчанию `raw-prices`) в группе из `spring.kafka.consumer.group-id` (по умолчанию `analytics-group`); вызывает `PriceAnalysisService`, оборачивает ошибки в `KafkaMessageProcessingException` |
 | Хранение | [PriceAnalysisService.analyzePrice](../analytics-service/src/main/java/io/github/solar/analytics/service/PriceAnalysisService.java) имеет `@Transactional`. [ProductRepository](../analytics-service/src/main/java/io/github/solar/analytics/repository/ProductRepository.java) ищет по `externalId`; [PriceHistoryRepository](../analytics-service/src/main/java/io/github/solar/analytics/repository/PriceHistoryRepository.java) сохраняет историю |
+
+Для переопределения маршрута передайте аргументы запуска analytics-service
+`--analytics.kafka.raw-prices-topic=raw-prices-dev` и
+`--spring.kafka.consumer.group-id=analytics-dev`. При смене топика настройте
+`steam.parser.kafka-topic` у parser-service на то же имя. Если у выбранной
+группы нет сохранённых offsets для топика, consumer начинает с `earliest`.
 
 ## Контракт и идентичность товара
 

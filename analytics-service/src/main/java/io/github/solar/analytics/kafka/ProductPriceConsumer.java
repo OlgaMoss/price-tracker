@@ -10,7 +10,7 @@ import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
 /**
- * Kafka consumer сырых цен из топика {@code raw-prices}.
+ * Kafka consumer сырых цен из настроенного топика.
  * Делегирует бизнес-логику анализа сервису {@link PriceAnalysisService}.
  */
 @Component
@@ -25,7 +25,7 @@ public class ProductPriceConsumer {
 	 *
 	 * @param message десериализованное сообщение из Kafka
 	 */
-	@KafkaListener(topics = "raw-prices", groupId = "analytics-group")
+	@KafkaListener(topics = "${analytics.kafka.raw-prices-topic}")
 	public void listenProductPrices(ProductPriceMessage message) {
 		String externalId = message == null ? null : message.getExternalId();
 		try {

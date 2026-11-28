@@ -14,7 +14,6 @@ import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessResourceFailureException;
-import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.MethodKafkaListenerEndpoint;
 import org.springframework.kafka.listener.ListenerExecutionFailedException;
@@ -67,8 +66,7 @@ class ProductPriceListenerContainerTest {
                 "{\"externalId\":\"steam-220\",\"title\":\"Half-Life 2\",\"price\":"
                         + (infrastructureFailure ? "12.340" : "12.345") + "}");
         Method method = ProductPriceConsumer.class.getMethod("listenProductPrices", ProductPriceMessage.class);
-        KafkaListener annotation = method.getAnnotation(KafkaListener.class);
-        String topic = annotation.topics()[0];
+        String topic = "raw-prices-container-test";
         TopicPartition partition = new TopicPartition(topic, 0);
         MockConsumer<String, ProductPriceMessage> transport = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
         transport.schedulePollTask(() -> {
@@ -105,7 +103,7 @@ class ProductPriceListenerContainerTest {
         handlers.afterPropertiesSet();
         MethodKafkaListenerEndpoint<String, ProductPriceMessage> endpoint = new MethodKafkaListenerEndpoint<>();
         endpoint.setId("bug-02-classification-" + infrastructureFailure);
-        endpoint.setGroupId(annotation.groupId());
+        endpoint.setGroupId("analytics-container-test");
         endpoint.setTopics(topic);
         endpoint.setBean(listener);
         endpoint.setMethod(method);
