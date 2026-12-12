@@ -36,6 +36,25 @@ class SteamApiClientTest {
 	private SteamApiClient steamApiClient;
 
 	/**
+	 * Проверяет, что неполный успешный ответ не превращается в штатный пропуск.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"{\"220\":{\"success\":true}}",
+			"{\"220\":{\"success\":true,\"data\":null}}",
+			"{\"220\":{\"success\":true,\"data\":{\"is_free\":true}}}"
+	})
+	void shouldRejectIncompleteSuccessfulResponse_WhenRequiredDataMissing(String body) {
+		// Given — синтетический успешный ответ без data или steam_appid
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails"))
+				.willReturn(aResponse().withHeader("Content-Type", "application/json").withBody(body)));
+
+		// When / Then — отсутствие обязательных данных является локальной ошибкой
+		assertThatThrownBy(() -> steamApiClient.fetchAppDetails(220))
+				.isInstanceOf(SteamApiException.class).hasMessageContaining("appId=220");
+	}
+
+	/**
 	 * Проверяет сохранение отсутствующей цены на синтетических JSON-примерах BUG-01.
 	 */
 	@ParameterizedTest

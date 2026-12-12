@@ -1,7 +1,8 @@
 # Реализованная архитектура
 
-Документ сверён с исходниками commit `ab635693ca71375ea41b76ad44369a3c88440dbe`
+Исходное описание сверено с commit `ab635693ca71375ea41b76ad44369a3c88440dbe`
 для [DOC-01](https://github.com/OlgaMoss/price-tracker/issues/25).
+Контракт обхода и режимы запуска актуализированы по реализации [BUG-03](https://github.com/OlgaMoss/price-tracker/issues/11).
 Это описание кода, а не подтверждение развёртывания или успешного сквозного запуска.
 [Режимы запуска и конфигурация](running.md) описаны отдельно.
 
@@ -42,8 +43,8 @@ flowchart LR
 | Этап | Реализация и подтверждение |
 | --- | --- |
 | HTTP-запрос | [SteamApiClient.fetchAppDetails](../parser-service/src/main/java/io/github/solar/parser/client/SteamApiClient.java): GET `appdetails` с `appids`, `cc` (страна) и `l=russian`. [ParserBeanConfig](../parser-service/src/main/java/io/github/solar/parser/config/ParserBeanConfig.java) создаёт `RestClient` и `ObjectMapper` |
-| Обход | [SteamPriceParsingService.parseAndPublishAll](../parser-service/src/main/java/io/github/solar/parser/service/SteamPriceParsingService.java) последовательно обходит настроенные `appIds`, выдерживает задержку между запросами. Пустой результат пропускается; исключение прерывает текущий обход |
-| Маппинг | [SteamPriceMapper.toProductPriceMessage](../parser-service/src/main/java/io/github/solar/parser/mapper/SteamPriceMapper.java) создаёт `steam-{appId}`, название, цену и URL магазина. При `is_free=true` цена `0.00`; платная игра без блока цены пропускается. Иначе используется `BigDecimal.valueOf(finalPrice, 2)` |
+| Обход | [SteamPriceParsingService.parseAndPublishAll](../parser-service/src/main/java/io/github/solar/parser/service/SteamPriceParsingService.java) последовательно обходит снимок настроенных `appIds`, выдерживает задержку между запросами и возвращает `ParsingResult`. Локальная ошибка игры не блокирует следующую; условия остановки описаны ниже |
+| Маппинг | [SteamPriceMapper.toProductPriceMessage](../parser-service/src/main/java/io/github/solar/parser/mapper/SteamPriceMapper.java) создаёт `steam-{appId}`, название, цену и URL магазина. При `is_free=true` цена `0.00`; отсутствие денежной цены без явной бесплатности вызывает `IncompleteSteamPriceException` и учитывается сервисом как `failed`. Иначе используется `BigDecimal.valueOf(finalPrice, 2)` |
 | Публикация | [RawPriceProducer.publish](../parser-service/src/main/java/io/github/solar/parser/kafka/RawPriceProducer.java) вызывает `KafkaTemplate.send(...).get()`. Ключ — `externalId`, топик из `steam.parser.kafka-topic`, по умолчанию `raw-prices` |
 | Потребление | [ProductPriceConsumer.listenProductPrices](../analytics-service/src/main/java/io/github/solar/analytics/kafka/ProductPriceConsumer.java) слушает топик из `analytics.kafka.raw-prices-topic` (по умолчанию `raw-prices`) в группе из `spring.kafka.consumer.group-id` (по умолчанию `analytics-group`); вызывает `PriceAnalysisService`, оборачивает ошибки в `KafkaMessageProcessingException` |
 | Хранение | [PriceAnalysisService.analyzePrice](../analytics-service/src/main/java/io/github/solar/analytics/service/PriceAnalysisService.java) имеет `@Transactional`. [ProductRepository](../analytics-service/src/main/java/io/github/solar/analytics/repository/ProductRepository.java) ищет по `externalId`; [PriceHistoryRepository](../analytics-service/src/main/java/io/github/solar/analytics/repository/PriceHistoryRepository.java) сохраняет историю |
@@ -53,6 +54,40 @@ flowchart LR
 `--spring.kafka.consumer.group-id=analytics-dev`. При смене топика настройте
 `steam.parser.kafka-topic` у parser-service на то же имя. Если у выбранной
 группы нет сохранённых offsets для топика, consumer начинает с `earliest`.
+
+## Результат обхода и ошибки
+
+[ParsingResult](../parser-service/src/main/java/io/github/solar/parser/service/ParsingResult.java)
+— неизменяемый результат одного вызова сервиса. Каждая позиция исходного списка учитывается ровно один раз,
+включая повторяющиеся `appId`; сумма четырёх счётчиков равна размеру списка на начало обхода.
+
+| Счётчик | Значение |
+| --- | --- |
+| `published` | Публикация сообщения успешно подтверждена |
+| `skipped` | Штатное отсутствие данных: Steam вернул `success=false` |
+| `failed` | Техническая ошибка обработки начатой позиции |
+| `notProcessed` | Обработка позиции не началась из-за остановки обхода |
+
+HTTP-ошибка, некорректный JSON, отсутствие обязательных `data`/`steam_appid` при `success=true`
+или неполная денежная цена дают `failed`, после чего сервис продолжает обход.
+Публикация Kafka обрабатывается отдельно: `PricePublishingException` останавливает обход
+с `stopReason=KAFKA_FAILURE`; текущая позиция становится `failed`, оставшиеся — `notProcessed`.
+Неожиданный `RuntimeException` останавливает работу с `UNEXPECTED_FAILURE`;
+если ошибка произошла при обработке позиции, она учитывается как `failed`.
+`COMPLETED` означает достижение конца списка и допускает локальные ошибки.
+
+Прерывание запроса, ожидания публикации или межигровой задержки останавливает обход
+с `INTERRUPTED` и сохранением interrupt flag. Незавершённая текущая позиция учитывается как `failed`;
+при прерывании между играми результаты завершённых позиций не меняются, а остальные — `notProcessed`.
+При установленном flag до начала обхода все позиции остаются `notProcessed`.
+Подтверждённые публикации не отменяются и внутри обхода не повторяются.
+
+Сервис журналирует причины с запрошенным `appId` и итог со всеми счётчиками и `stopReason`.
+RunOnce использует этот результат для exit code: `0` только при `COMPLETED` и `failed=0`, иначе `1`.
+Scheduler после локальной ошибки Steam или отказа Kafka остаётся работающим;
+следующий запуск начинает полный обход с новым результатом и независимыми счётчиками.
+Расписание не меняется; подробности завершения процесса — в [режимах запуска](running.md).
+Прикладные retry, checkpoints и дедупликация между запусками не реализованы.
 
 ## Контракт и идентичность товара
 
@@ -65,8 +100,9 @@ JSON producer/consumer настроены в [parser application.yaml](../parser
 Поле `currency` есть в [SteamPriceOverview](../parser-service/src/main/java/io/github/solar/parser/dto/SteamPriceOverview.java),
 но маппер его игнорирует. Контракт не содержит явной бесплатности, `eventId` или времени наблюдения.
 [SteamAppData](../parser-service/src/main/java/io/github/solar/parser/dto/SteamAppData.java) использует
-primitive `boolean` для бесплатности, а `SteamPriceOverview` — primitive `int` для цены:
-отсутствие этих полей не различается со значениями по умолчанию. Полной проверки наблюдения нет.
+`Boolean` для бесплатности, а `SteamPriceOverview` — `Integer` для конечной цены:
+отсутствие этих полей различается с явными false и нулём. Маппер отклоняет отсутствие денежной цены,
+если нет явного `is_free=true`. Полной проверки наблюдения, включая валюту и идентичность ответа, нет.
 
 [Product](../analytics-service/src/main/java/io/github/solar/analytics/entity/Product.java)
 имеет уникальный `external_id`, построенный только по игре. Поэтому наблюдения одной игры
@@ -115,6 +151,10 @@ Producer-настройки в analytics YAML не означают реализ
 Примеры в стандартах `CLAUDE.md` и `.cursorrules` иллюстрируют оформление тестов.
 
 `RawPriceProducer` ждёт результат отправки и оборачивает ошибки в `PricePublishingException`.
+При `InterruptedException` во время ожидания подтверждения producer восстанавливает interrupt flag
+и сохраняет исключение как cause. Оркестратор завершает такой обход с `stopReason=INTERRUPTED`,
+а не `KAFKA_FAILURE`: текущая публикация учитывается как `failed`, оставшиеся позиции — `notProcessed`.
+При прерывании межигровой задержки результаты завершённых позиций сохраняются.
 `PriceAnalysisService` объединяет запись товара и истории JPA-транзакцией.
 Эти механизмы не подтверждают атомарность PostgreSQL commit и Kafka offset commit.
 В исходниках нет прикладных outbox, дедупликации по событию, `@Version`, политики DLT/replay

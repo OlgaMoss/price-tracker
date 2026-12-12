@@ -2,6 +2,7 @@ package io.github.solar.parser.client;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import io.github.solar.parser.config.SteamParserProperties;
 import io.github.solar.parser.dto.SteamAppData;
 import io.github.solar.parser.exception.SteamApiException;
@@ -29,7 +30,8 @@ public class SteamApiClient {
 	 * Загружает детали приложения Steam по идентификатору.
 	 *
 	 * @param appId идентификатор приложения в Steam
-	 * @return данные приложения, если API вернул успешный ответ
+	 * @return данные приложения или пустой результат только при явном success=false
+	 * @throws SteamApiException при HTTP-ошибке, некорректном JSON или отсутствии обязательных данных ответа
 	 */
 	public Optional<SteamAppData> fetchAppDetails(int appId) {
 		String url = "%s?appids=%d&cc=%s&l=russian".formatted(
@@ -50,16 +52,22 @@ public class SteamApiClient {
 	private Optional<SteamAppData> parseResponse(int appId, String responseBody) {
 		try {
 			JsonNode root = objectMapper.readTree(responseBody);
-			JsonNode appNode = root.get(String.valueOf(appId));
+			JsonNode appNode = root == null ? null : root.get(String.valueOf(appId));
 
-			if (appNode == null || !appNode.path("success").asBoolean(false)) {
+			if (appNode == null || !appNode.path("success").isBoolean()) {
+				throw new SteamApiException("Отсутствует узел приложения или boolean success для appId=" + appId);
+			}
+			if (!appNode.get("success").booleanValue()) {
 				log.warn("Steam API не вернул данные: appId={}", appId);
 				return Optional.empty();
 			}
 
 			SteamAppData data = objectMapper.treeToValue(appNode.get("data"), SteamAppData.class);
-			return Optional.ofNullable(data);
-		} catch (Exception e) {
+			if (data == null || data.getSteamAppId() == null) {
+				throw new SteamApiException("Отсутствует data или steam_appid для appId=" + appId);
+			}
+			return Optional.of(data);
+		} catch (JsonProcessingException e) {
 			throw new SteamApiException("Ошибка разбора ответа Steam API для appId=" + appId, e);
 		}
 	}

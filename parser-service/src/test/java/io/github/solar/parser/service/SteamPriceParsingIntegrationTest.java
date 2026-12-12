@@ -1,0 +1,254 @@
+package io.github.solar.parser.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
+import com.github.tomakehurst.wiremock.stubbing.Scenario;
+import io.github.solar.common.dto.ProductPriceMessage;
+import io.github.solar.parser.config.SteamParserProperties;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.AdminClientConfig;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.serializer.JsonSerializer;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.kafka.KafkaContainer;
+
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
+import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
+import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Проверяет полный путь HTTP → production-клиент и оркестратор → production producer → Kafka broker.
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
+		"steam.parser.run-once=false",
+		"steam.parser.schedule-cron=-",
+		"steam.parser.app-ids=220,570,730",
+		"steam.parser.country-code=us",
+		"steam.parser.request-delay-ms=0",
+		"spring.kafka.producer.properties.max.block.ms=5000",
+		"spring.kafka.producer.properties.request.timeout.ms=2000",
+		"spring.kafka.producer.properties.delivery.timeout.ms=5000"
+})
+@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
+@ExtendWith(OutputCaptureExtension.class)
+@Execution(ExecutionMode.SAME_THREAD)
+class SteamPriceParsingIntegrationTest {
+
+	private static final String SCENARIO = "sequential-parsing";
+
+	@Container
+	static KafkaContainer kafka = new KafkaContainer("apache/kafka-native:3.8.0")
+			.withLabel("price-tracker.test", "bug-03-parsing")
+			.withStartupTimeout(Duration.ofSeconds(90));
+
+	@RegisterExtension
+	static WireMockExtension wireMock = WireMockExtension.newInstance()
+			.options(wireMockConfig().dynamicPort()).build();
+
+	@Autowired
+	private SteamPriceParsingService service;
+
+	@Autowired
+	private SteamParserProperties properties;
+
+	@Autowired
+	private KafkaTemplate<String, ProductPriceMessage> kafkaTemplate;
+
+	@Autowired
+	private ObjectMapper objectMapper;
+
+	private String topic;
+
+	/**
+	 * Направляет production HTTP-клиент и Kafka producer в изолированные тестовые ресурсы.
+	 */
+	@DynamicPropertySource
+	static void configureEndpoints(DynamicPropertyRegistry registry) {
+		registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
+		registry.add("steam.parser.api-base-url", () -> wireMock.baseUrl() + "/api/appdetails");
+	}
+
+	/**
+	 * Проверяет, что producer сохранил serializer и type headers из production application.yaml.
+	 */
+	@BeforeEach
+	void verifyProductionSerialization() {
+		var configuration = kafkaTemplate.getProducerFactory().getConfigurationProperties();
+		assertThat(configuration.get(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG)).isEqualTo(StringSerializer.class);
+		assertThat(configuration.get(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG)).isEqualTo(JsonSerializer.class);
+		assertThat(String.valueOf(configuration.get(JsonSerializer.ADD_TYPE_INFO_HEADERS))).isEqualTo("true");
+	}
+
+	/**
+	 * Удаляет созданный топик даже при падении проверки; контекст и контейнер закрываются расширениями JUnit.
+	 */
+	@AfterEach
+	void deleteTestTopic() throws Exception {
+		if (topic != null) {
+			Admin admin = admin();
+			try {
+				admin.deleteTopics(List.of(topic)).all().get(10, TimeUnit.SECONDS);
+			} finally {
+				admin.close(Duration.ofSeconds(5));
+			}
+		}
+	}
+
+	/**
+	 * Проверяет продолжение после HTTP 503 в середине списка и ровно две подтверждённые публикации.
+	 */
+	@Test
+	@Timeout(45)
+	void shouldPublishOtherGamesOnce_WhenMiddleSteamRequestFails() throws Exception {
+		// Given — WireMock разрешает корректные ответы только в порядке 220 → 570 → 730
+		createTopic(Map.of());
+		stubGame(220, "Game 220", 499, Scenario.STARTED, "first-done");
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("570"))
+				.inScenario(SCENARIO).whenScenarioStateIs("first-done").willSetStateTo("second-done")
+				.willReturn(aResponse().withStatus(503).withBody("Steam temporarily unavailable")));
+		stubGame(730, "Game 730", 1299, "second-done", "done");
+
+		// When — вызывается точка входа одного обхода с реальными HTTP и Kafka, без моков компонентов
+		ParsingResult result = service.parseAndPublishAll();
+
+		// Then — ошибка локальна, счётчики точны, нет повторных запросов и записей Kafka
+		assertThat(result).isEqualTo(new ParsingResult(2, 0, 1, 0, ParsingResult.StopReason.COMPLETED));
+		verifyRequests(1, 1, 1);
+		var records = readAllRecords(2);
+		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220", "steam-730");
+		assertMessage(records.get(0), 220, "Game 220", "4.99");
+		assertMessage(records.get(1), 730, "Game 730", "12.99");
+	}
+
+	/**
+	 * Проверяет окончательный отказ реального broker из-за лимита топика без гонок с отключением Kafka.
+	 */
+	@Test
+	@Timeout(45)
+	void shouldStopBeforeNextHttpRequest_WhenBrokerRejectsOversizedMessage(CapturedOutput output) throws Exception {
+		// Given — первая запись помещается в топик, вторая превышает broker-side max.message.bytes
+		createTopic(Map.of("max.message.bytes", "1024"));
+		stubGame(220, "Game 220", 499, Scenario.STARTED, "first-done");
+		stubGame(570, "Oversized game " + "x".repeat(16_384), 999, "first-done", "second-done");
+		stubGame(730, "Game 730", 1299, "second-done", "done");
+
+		// When — настоящий producer получает от broker окончательную ошибку размера записи
+		ParsingResult result = service.parseAndPublishAll();
+
+		// Then — предыдущая запись сохранена, текущая failed, последняя позиция не начата
+		assertThat(result).isEqualTo(new ParsingResult(1, 0, 1, 1, ParsingResult.StopReason.KAFKA_FAILURE));
+		assertThat(output.getAll()).contains("RecordTooLargeException");
+		verifyRequests(1, 1, 0);
+		var records = readAllRecords(1);
+		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220");
+		assertMessage(records.getFirst(), 220, "Game 220", "4.99");
+	}
+
+	private Admin admin() {
+		return Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers(),
+				AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 5000, AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, 5000));
+	}
+
+	private void createTopic(Map<String, String> config) throws Exception {
+		String name = "bug-03-" + UUID.randomUUID();
+		Admin admin = admin();
+		try {
+			admin.createTopics(List.of(new NewTopic(name, 1, (short) 1).configs(config)))
+					.all().get(10, TimeUnit.SECONDS);
+		} finally {
+			admin.close(Duration.ofSeconds(5));
+		}
+		topic = name;
+		properties.setKafkaTopic(topic);
+	}
+
+	private void stubGame(int appId, String title, int finalPrice, String state, String nextState) throws Exception {
+		String body = objectMapper.writeValueAsString(Map.of(String.valueOf(appId), Map.of("success", true,
+				"data", Map.of("steam_appid", appId, "name", title, "is_free", false,
+						"price_overview", Map.of("currency", "USD", "final", finalPrice)))));
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("" + appId))
+				.withQueryParam("cc", equalTo("us")).withQueryParam("l", equalTo("russian"))
+				.withHeader("User-Agent", equalTo("SteamPriceMonitor/1.0"))
+				.inScenario(SCENARIO).whenScenarioStateIs(state).willSetStateTo(nextState)
+				.willReturn(aResponse().withHeader("Content-Type", "application/json").withBody(body)));
+	}
+
+	private void verifyRequests(int first, int second, int third) {
+		wireMock.verify(first, getRequestedFor(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("220")));
+		wireMock.verify(second, getRequestedFor(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("570")));
+		wireMock.verify(third, getRequestedFor(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("730")));
+		assertThat(wireMock.getAllServeEvents()).hasSize(first + second + third);
+	}
+
+	private List<ConsumerRecord<String, byte[]>> readAllRecords(int expectedCount) {
+		var configuration = Map.<String, Object>of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers(),
+				ConsumerConfig.GROUP_ID_CONFIG, "bug-03-reader-" + UUID.randomUUID(),
+				ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false, ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 5000);
+		var consumer = new KafkaConsumer<>(configuration, new StringDeserializer(), new ByteArrayDeserializer());
+		try {
+			var partition = new TopicPartition(topic, 0);
+			consumer.assign(List.of(partition));
+			consumer.seekToBeginning(List.of(partition));
+			var records = new ArrayList<ConsumerRecord<String, byte[]>>();
+			long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+			while (records.size() < expectedCount && System.nanoTime() < deadline) {
+				consumer.poll(Duration.ofMillis(250)).forEach(records::add);
+			}
+			assertThat(records).hasSize(expectedCount);
+			// Все send().get() завершены: high watermark проверяет и записи за пределами полученного batch.
+			assertThat(consumer.endOffsets(List.of(partition), Duration.ofSeconds(5)))
+					.containsEntry(partition, (long) expectedCount);
+			return records;
+		} finally {
+			consumer.close(Duration.ofSeconds(5));
+		}
+	}
+
+	private void assertMessage(ConsumerRecord<String, byte[]> record, int appId, String title, String price) throws Exception {
+		assertThat(record.headers().lastHeader("__TypeId__")).isNotNull();
+		assertThat(new String(record.headers().lastHeader("__TypeId__").value(), StandardCharsets.UTF_8))
+				.isEqualTo(ProductPriceMessage.class.getName());
+		assertThat(objectMapper.readValue(record.value(), ProductPriceMessage.class))
+				.isEqualTo(new ProductPriceMessage("steam-" + appId, title, new BigDecimal(price),
+						"https://store.steampowered.com/app/" + appId));
+	}
+}

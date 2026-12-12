@@ -30,6 +30,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.doAnswer;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
@@ -53,28 +54,201 @@ class SteamPriceParsingServiceTest {
 	private SteamPriceParsingService parsingService;
 
 	/**
-	 * Проверяет распространение ошибки Steam API без подмены ошибкой неполной цены.
+	 * Проверяет новый результат с нулевыми счётчиками для пустого обхода после технической ошибки.
 	 */
 	@Test
-	void shouldPropagateSteamApiException_WhenFetchingFails() {
-		// Given — ошибка клиента для первой игры
-		SteamApiException failure = new SteamApiException("Ошибка Steam API для appId=220");
-		when(properties.getAppIds()).thenReturn(List.of(220, 570));
-		when(steamApiClient.fetchAppDetails(220)).thenThrow(failure);
+	void shouldReturnNewZeroCounters_WhenEmptyRunFollowsFailedRun() {
+		// Given — первый обход завершается локальной ошибкой, следующий список пуст
+		when(properties.getAppIds()).thenReturn(List.of(220)).thenReturn(List.of());
+		when(steamApiClient.fetchAppDetails(220)).thenThrow(new SteamApiException("Steam unavailable"));
 
-		// When — запуск обхода
-		Throwable error = catchThrowable(parsingService::parseAndPublishAll);
+		// When — один экземпляр сервиса выполняет два независимых обхода
+		ParsingResult first = parsingService.parseAndPublishAll();
+		ParsingResult second = parsingService.parseAndPublishAll();
 
-		// Then — исходное исключение не подавляется, недостоверная цена не публикуется
-		assertThat(error).isSameAs(failure);
+		// Then — результат новый, прежняя ошибка не попала в счётчики следующего обхода
+		assertThat(first).isEqualTo(new ParsingResult(0, 0, 1, 0, ParsingResult.StopReason.COMPLETED));
+		assertThat(second).isNotSameAs(first)
+				.isEqualTo(new ParsingResult(0, 0, 0, 0, ParsingResult.StopReason.COMPLETED));
+		verify(steamApiClient).fetchAppDetails(220);
 		verify(rawPriceProducer, never()).publish(any());
 	}
 
 	/**
-	 * Проверяет распространение ошибки Kafka и отсутствие запроса следующей игры.
+	 * Проверяет остановку при неожиданной ошибке без подмены успешным завершением.
 	 */
 	@Test
-	void shouldPropagatePricePublishingExceptionAndStop_WhenPublishingFails() {
+	void shouldStopWithUnexpectedFailure_WhenUnexpectedRuntimeExceptionOccurs(CapturedOutput output) {
+		// Given — ошибка кода не относится к локальным ошибкам Steam
+		when(properties.getAppIds()).thenReturn(List.of(220, 570));
+		when(steamApiClient.fetchAppDetails(220)).thenThrow(new IllegalStateException("Unexpected client failure"));
+
+		// When — обход останавливается на текущей позиции
+		ParsingResult result = parsingService.parseAndPublishAll();
+
+		// Then — причина и остаток сохранены, следующая игра не запрошена
+		assertThat(result).isEqualTo(new ParsingResult(0, 0, 1, 1, ParsingResult.StopReason.UNEXPECTED_FAILURE));
+		assertThat(output.getAll()).contains("appId=220", "Unexpected client failure");
+		verify(steamApiClient, never()).fetchAppDetails(570);
+		verify(rawPriceProducer, never()).publish(any());
+	}
+
+	/**
+	 * Проверяет продолжение обхода после локальной ошибки Steam в середине списка.
+	 */
+	@Test
+	void shouldPublishNextGame_WhenSteamFailsInMiddle() {
+		// Given — первая игра корректна, запрос второй завершается технической ошибкой
+		when(properties.getAppIds()).thenReturn(List.of(220, 570, 730));
+		when(steamApiClient.fetchAppDetails(220)).thenReturn(Optional.of(freeApp(220, "First game")));
+		when(steamApiClient.fetchAppDetails(570)).thenThrow(new SteamApiException("Steam unavailable: appId=570"));
+		when(steamApiClient.fetchAppDetails(730)).thenReturn(Optional.of(freeApp(730, "Next game")));
+
+		// When — локальная ошибка не должна выходить из обхода
+		Throwable error = catchThrowable(parsingService::parseAndPublishAll);
+
+		// Then — следующая игра обработана, каждая успешная позиция опубликована один раз
+		verify(steamApiClient).fetchAppDetails(730);
+		ArgumentCaptor<ProductPriceMessage> messages = ArgumentCaptor.forClass(ProductPriceMessage.class);
+		verify(rawPriceProducer, times(2)).publish(messages.capture());
+		assertThat(messages.getAllValues()).extracting(ProductPriceMessage::getExternalId)
+				.containsExactly("steam-220", "steam-730");
+		assertThat(error).isNull();
+	}
+
+	/**
+	 * Проверяет отдельный учёт публикации, штатного пропуска и неполной цены BUG-01.
+	 */
+	@Test
+	void shouldReturnAllCounters_WhenPublishedSkippedAndFailedPositionsPresent() throws Exception {
+		// Given — три позиции с разными исходами, обход должен дойти до конца
+		when(properties.getAppIds()).thenReturn(List.of(220, 570, 730));
+		when(steamApiClient.fetchAppDetails(220)).thenReturn(Optional.of(freeApp(220, "Published game")));
+		when(steamApiClient.fetchAppDetails(570)).thenReturn(Optional.empty());
+		when(steamApiClient.fetchAppDetails(730)).thenReturn(Optional.of(incompletePaidApp("missing")));
+
+		// When — выполнение обхода с типизированным результатом
+		ParsingResult result = parsingService.parseAndPublishAll();
+
+		// Then — каждая позиция учтена ровно один раз, необработанных позиций нет
+		assertThat(result).as("Обход должен возвращать результат с четырьмя счётчиками").isNotNull();
+		assertThat(result).extracting(ParsingResult::getPublished, ParsingResult::getSkipped,
+				ParsingResult::getFailed, ParsingResult::getNotProcessed)
+				.containsExactly(1, 1, 1, 0);
+		assertThat(result.getStopReason()).isEqualTo(ParsingResult.StopReason.COMPLETED);
+		verify(rawPriceProducer).publish(any(ProductPriceMessage.class));
+	}
+
+	/**
+	 * Проверяет управляемую остановку после отказа Kafka без запросов оставшихся игр.
+	 */
+	@Test
+	void shouldStopWithoutRequestingRemainingGames_WhenKafkaFailsInMiddle() {
+		// Given — первая публикация успешна, вторая завершается окончательным отказом
+		when(properties.getAppIds()).thenReturn(List.of(220, 570, 730, 440));
+		when(steamApiClient.fetchAppDetails(220)).thenReturn(Optional.of(freeApp(220, "Published game")));
+		when(steamApiClient.fetchAppDetails(570)).thenReturn(Optional.of(freeApp(570, "Failed game")));
+		doAnswer(invocation -> {
+			ProductPriceMessage message = invocation.getArgument(0);
+			if ("steam-570".equals(message.getExternalId())) {
+				throw new PricePublishingException("Kafka unavailable: steam-570", new IllegalStateException("outage"));
+			}
+			return null;
+		}).when(rawPriceProducer).publish(any(ProductPriceMessage.class));
+
+		// When — окончательный отказ должен завершать обход управляемо
+		Throwable error = catchThrowable(parsingService::parseAndPublishAll);
+
+		// Then — следующие запросы не начаты, успешная позиция не публикуется повторно
+		verify(steamApiClient, never()).fetchAppDetails(730);
+		verify(steamApiClient, never()).fetchAppDetails(440);
+		ArgumentCaptor<ProductPriceMessage> messages = ArgumentCaptor.forClass(ProductPriceMessage.class);
+		verify(rawPriceProducer, times(2)).publish(messages.capture());
+		assertThat(messages.getAllValues()).extracting(ProductPriceMessage::getExternalId)
+				.containsExactly("steam-220", "steam-570");
+		assertThat(error).as("Отказ Kafka должен быть отражён в результате обхода").isNull();
+	}
+
+	/**
+	 * Проверяет четыре ненулевых счётчика при остановке смешанного обхода из-за Kafka.
+	 */
+	@Test
+	void shouldCountRemainingPositions_WhenKafkaStopsMixedRun() throws Exception {
+		// Given — публикация, пропуск, неполная цена, отказ Kafka и две не начатые позиции
+		when(properties.getAppIds()).thenReturn(List.of(220, 570, 730, 440, 400, 500));
+		when(steamApiClient.fetchAppDetails(220)).thenReturn(Optional.of(freeApp(220, "Published game")));
+		when(steamApiClient.fetchAppDetails(570)).thenReturn(Optional.empty());
+		when(steamApiClient.fetchAppDetails(730)).thenReturn(Optional.of(incompletePaidApp("missing")));
+		when(steamApiClient.fetchAppDetails(440)).thenReturn(Optional.of(freeApp(440, "Failed publication")));
+		doAnswer(invocation -> {
+			ProductPriceMessage message = invocation.getArgument(0);
+			if ("steam-440".equals(message.getExternalId())) {
+				throw new PricePublishingException("Kafka unavailable: steam-440", new IllegalStateException("outage"));
+			}
+			return null;
+		}).when(rawPriceProducer).publish(any(ProductPriceMessage.class));
+
+		// When — управляемая остановка с типизированным результатом
+		ParsingResult result = parsingService.parseAndPublishAll();
+
+		// Then — сумма счётчиков равна шести, текущая ошибка отделена от не начатых позиций
+		assertThat(result).isNotNull();
+		assertThat(result).extracting(ParsingResult::getPublished, ParsingResult::getSkipped,
+				ParsingResult::getFailed, ParsingResult::getNotProcessed)
+				.containsExactly(1, 1, 2, 2);
+		assertThat(result.getStopReason()).isEqualTo(ParsingResult.StopReason.KAFKA_FAILURE);
+		verify(steamApiClient, never()).fetchAppDetails(400);
+		verify(steamApiClient, never()).fetchAppDetails(500);
+	}
+
+	/**
+	 * Проверяет однократную публикацию каждой позиции, включая повторяющиеся appId.
+	 */
+	@Test
+	void shouldPublishEachPositionOnce_WhenAppIdsContainDuplicates() {
+		// Given — один appId намеренно указан в двух самостоятельных позициях
+		when(properties.getAppIds()).thenReturn(List.of(220, 570, 220));
+		when(steamApiClient.fetchAppDetails(220)).thenReturn(Optional.of(freeApp(220, "Repeated game")));
+		when(steamApiClient.fetchAppDetails(570)).thenReturn(Optional.of(freeApp(570, "Other game")));
+
+		// When — последовательный обход всех позиций
+		parsingService.parseAndPublishAll();
+
+		// Then — нет ни повторного обхода успешных позиций, ни дедупликации исходного списка
+		verify(steamApiClient, times(2)).fetchAppDetails(220);
+		verify(steamApiClient).fetchAppDetails(570);
+		ArgumentCaptor<ProductPriceMessage> messages = ArgumentCaptor.forClass(ProductPriceMessage.class);
+		verify(rawPriceProducer, times(3)).publish(messages.capture());
+		assertThat(messages.getAllValues()).extracting(ProductPriceMessage::getExternalId)
+				.containsExactly("steam-220", "steam-570", "steam-220");
+	}
+
+	/**
+	 * Проверяет учёт ошибки Steam API и сохранение её причины в журнале.
+	 */
+	@Test
+	void shouldCountSteamApiFailureAndLogCause_WhenFetchingFails(CapturedOutput output) {
+		// Given — ошибка клиента для первой игры
+		SteamApiException failure = new SteamApiException("Ошибка Steam API для appId=220");
+		when(properties.getAppIds()).thenReturn(List.of(220, 570));
+		when(steamApiClient.fetchAppDetails(220)).thenThrow(failure);
+		when(steamApiClient.fetchAppDetails(570)).thenReturn(Optional.empty());
+
+		// When — локальная ошибка фиксируется, обход продолжается до следующего пропуска
+		ParsingResult result = parsingService.parseAndPublishAll();
+
+		// Then — исходная причина сохранена, недостоверная цена не публикуется
+		assertThat(result).isEqualTo(new ParsingResult(0, 1, 1, 0, ParsingResult.StopReason.COMPLETED));
+		assertThat(output.getAll()).contains(failure.getMessage(), SteamApiException.class.getName());
+		verify(steamApiClient).fetchAppDetails(570);
+		verify(rawPriceProducer, never()).publish(any());
+	}
+
+	/**
+	 * Проверяет остановку при ошибке Kafka, сохранение причины и отсутствие следующего запроса.
+	 */
+	@Test
+	void shouldReturnKafkaFailureAndStop_WhenPublishingFails(CapturedOutput output) {
 		// Given — окончательная ошибка producer для первой игры
 		PricePublishingException failure = new PricePublishingException(
 				"Не удалось опубликовать цену: steam-220", new IllegalStateException("Kafka unavailable"));
@@ -82,11 +256,12 @@ class SteamPriceParsingServiceTest {
 		when(steamApiClient.fetchAppDetails(220)).thenReturn(Optional.of(paidApp(220, "First game", 499)));
 		doThrow(failure).when(rawPriceProducer).publish(any(ProductPriceMessage.class));
 
-		// When — запуск обхода
-		Throwable error = catchThrowable(parsingService::parseAndPublishAll);
+		// When — окончательная ошибка завершает обход управляемо
+		ParsingResult result = parsingService.parseAndPublishAll();
 
-		// Then — исходная ошибка доходит до вызывающего кода, обход остановлен
-		assertThat(error).isSameAs(failure);
+		// Then — причина доступна в результате и журнале, обход остановлен
+		assertThat(result).isEqualTo(new ParsingResult(0, 0, 1, 1, ParsingResult.StopReason.KAFKA_FAILURE));
+		assertThat(output.getAll()).contains(failure.getMessage(), "Kafka unavailable", PricePublishingException.class.getName());
 		verify(rawPriceProducer).publish(any(ProductPriceMessage.class));
 		verify(steamApiClient, never()).fetchAppDetails(570);
 	}
