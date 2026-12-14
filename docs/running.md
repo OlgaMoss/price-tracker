@@ -11,12 +11,24 @@
 | Режим | Условие | Поведение и источник |
 | --- | --- | --- |
 | Scheduler | `steam.parser.run-once=false` либо свойство отсутствует | [SteamPriceParserScheduler](../parser-service/src/main/java/io/github/solar/parser/scheduler/SteamPriceParserScheduler.java): вызов `parseAndPublishAll()` по `steam.parser.schedule-cron` |
-| RunOnce | `steam.parser.run-once=true` | [RunOnceParserRunner](../parser-service/src/main/java/io/github/solar/parser/runner/RunOnceParserRunner.java): один обход при старте через `ApplicationRunner`; после успеха `SpringApplication.exit` и `System.exit(0)` |
+| RunOnce | `steam.parser.run-once=true` | [RunOnceParserRunner](../parser-service/src/main/java/io/github/solar/parser/runner/RunOnceParserRunner.java): один обход при старте через `ApplicationRunner`; затем `SpringApplication.exit` и `System.exit` с кодом по результату обхода |
 
 В обоих режимах используется [SteamPriceParsingService](../parser-service/src/main/java/io/github/solar/parser/service/SteamPriceParsingService.java).
-Пустые результаты пропускаются; исключение прерывает текущий обход.
-В RunOnce исключение возникает до участка успешного завершения. Отдельной логики продолжения
-с последнего приложения или сохранения прогресса нет. Повторный запуск начинает обход заново.
+Сервис формирует и журналирует `ParsingResult`: штатное отсутствие данных учитывается как `skipped`,
+локальные ошибки Steam — как `failed` с продолжением обхода. Ошибка Kafka, прерывание или неожиданная
+ошибка останавливают обход с отдельной причиной; оставшиеся позиции учитываются как `notProcessed`.
+Успешно подтверждённые публикации учитываются как `published`; сумма четырёх счётчиков равна размеру
+исходного списка. Подробная [классификация ошибок и stopReason](architecture.md#результат-обхода-и-ошибки)
+описана в архитектуре.
+RunOnce использует результат для выбора exit code: `0` только при `stopReason=COMPLETED` и `failed=0`,
+включая только пропуски и пустой список; иначе `1`. Счётчики повторно в RunOnce не журналируются.
+При управляемом прерывании interrupt flag временно снимается для закрытия Spring-контекста
+и восстанавливается перед `System.exit`.
+Отдельной логики продолжения с последней позиции или сохранения прогресса нет.
+Повторный запуск начинает обход заново с независимыми счётчиками.
+Scheduler после локальных ошибок Steam и окончательного отказа Kafka ожидает следующий запуск
+по прежнему расписанию, не завершая процесс. Каждый вызов создаёт новый `ParsingResult`;
+ошибки и счётчики предыдущего обхода не переносятся. Прерывание текущего обхода сохраняет interrupt flag.
 
 ## Настройки по умолчанию
 

@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.web.client.RestClient;
 
 import java.util.Optional;
@@ -34,6 +35,40 @@ class SteamApiClientTest {
 			.build();
 
 	private SteamApiClient steamApiClient;
+
+	/**
+	 * Проверяет локальную классификацию ответов без JSON, включая отсутствие тела и пробелы.
+	 */
+	@ParameterizedTest(name = "HTTP {0}, body=[{1}]")
+	@CsvSource({"204, ''", "200, ''", "200, '   '"})
+	void shouldThrowSteamApiException_WhenResponseBodyIsEmptyOrWhitespace(int status, String body) {
+		// Given — настоящий HTTP-ответ без данных приложения
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails"))
+				.willReturn(aResponse().withStatus(status).withHeader("Content-Type", "application/json").withBody(body)));
+
+		// When / Then — пустой ответ должен быть локальной ошибкой с контекстом запрошенной игры
+		assertThatThrownBy(() -> steamApiClient.fetchAppDetails(220))
+				.isInstanceOf(SteamApiException.class).hasMessageContaining("appId=220");
+	}
+
+	/**
+	 * Проверяет, что неполный успешный ответ не превращается в штатный пропуск.
+	 */
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"{\"220\":{\"success\":true}}",
+			"{\"220\":{\"success\":true,\"data\":null}}",
+			"{\"220\":{\"success\":true,\"data\":{\"is_free\":true}}}"
+	})
+	void shouldRejectIncompleteSuccessfulResponse_WhenRequiredDataMissing(String body) {
+		// Given — синтетический успешный ответ без data или steam_appid
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails"))
+				.willReturn(aResponse().withHeader("Content-Type", "application/json").withBody(body)));
+
+		// When / Then — отсутствие обязательных данных является локальной ошибкой
+		assertThatThrownBy(() -> steamApiClient.fetchAppDetails(220))
+				.isInstanceOf(SteamApiException.class).hasMessageContaining("appId=220");
+	}
 
 	/**
 	 * Проверяет сохранение отсутствующей цены на синтетических JSON-примерах BUG-01.
