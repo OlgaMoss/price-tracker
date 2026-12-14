@@ -50,6 +50,9 @@ public class SteamApiClient {
 	}
 
 	private Optional<SteamAppData> parseResponse(int appId, String responseBody) {
+		if (responseBody == null || responseBody.isBlank()) {
+			throw new SteamApiException("Пустой ответ Steam API для appId=" + appId);
+		}
 		try {
 			JsonNode root = objectMapper.readTree(responseBody);
 			JsonNode appNode = root == null ? null : root.get(String.valueOf(appId));

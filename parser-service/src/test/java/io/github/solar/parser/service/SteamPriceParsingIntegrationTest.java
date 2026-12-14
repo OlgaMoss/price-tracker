@@ -24,6 +24,8 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -156,6 +158,33 @@ class SteamPriceParsingIntegrationTest {
 		var records = readAllRecords(2);
 		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220", "steam-730");
 		assertMessage(records.get(0), 220, "Game 220", "4.99");
+		assertMessage(records.get(1), 730, "Game 730", "12.99");
+	}
+
+	/**
+	 * Проверяет полный обход HTTP → Kafka после пустого ответа второй игры, включая HTTP 204 и пробелы.
+	 */
+	@ParameterizedTest(name = "HTTP {0}, body=[{1}]")
+	@CsvSource({"204, ''", "200, ''", "200, '   '"})
+	@Timeout(45)
+	void shouldPublishNextGame_WhenMiddleHttpResponseIsEmptyOrWhitespace(int status, String body) throws Exception {
+		// Given — корректная игра, пустой ответ и следующая корректная игра в заданном порядке
+		createTopic(Map.of());
+		stubGame(220, "Game 220", 499, Scenario.STARTED, "first-done");
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("570"))
+				.inScenario(SCENARIO).whenScenarioStateIs("first-done").willSetStateTo("second-done")
+				.willReturn(aResponse().withStatus(status).withHeader("Content-Type", "application/json").withBody(body)));
+		stubGame(730, "Game 730", 1299, "second-done", "done");
+
+		// When — реальные production-компоненты выполняют HTTP-запросы и публикацию в Kafka
+		ParsingResult result = service.parseAndPublishAll();
+
+		// Then — пустой ответ failed, обход завершён, каждая корректная позиция опубликована ровно один раз
+		assertThat(result).isEqualTo(new ParsingResult(2, 0, 1, 0, ParsingResult.StopReason.COMPLETED));
+		verifyRequests(1, 1, 1);
+		var records = readAllRecords(2);
+		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220", "steam-730");
+		assertMessage(records.getFirst(), 220, "Game 220", "4.99");
 		assertMessage(records.get(1), 730, "Game 730", "12.99");
 	}
 

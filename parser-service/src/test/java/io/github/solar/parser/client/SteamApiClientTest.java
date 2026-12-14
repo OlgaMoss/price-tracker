@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.web.client.RestClient;
 
 import java.util.Optional;
@@ -34,6 +35,21 @@ class SteamApiClientTest {
 			.build();
 
 	private SteamApiClient steamApiClient;
+
+	/**
+	 * Проверяет локальную классификацию ответов без JSON, включая отсутствие тела и пробелы.
+	 */
+	@ParameterizedTest(name = "HTTP {0}, body=[{1}]")
+	@CsvSource({"204, ''", "200, ''", "200, '   '"})
+	void shouldThrowSteamApiException_WhenResponseBodyIsEmptyOrWhitespace(int status, String body) {
+		// Given — настоящий HTTP-ответ без данных приложения
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails"))
+				.willReturn(aResponse().withStatus(status).withHeader("Content-Type", "application/json").withBody(body)));
+
+		// When / Then — пустой ответ должен быть локальной ошибкой с контекстом запрошенной игры
+		assertThatThrownBy(() -> steamApiClient.fetchAppDetails(220))
+				.isInstanceOf(SteamApiException.class).hasMessageContaining("appId=220");
+	}
 
 	/**
 	 * Проверяет, что неполный успешный ответ не превращается в штатный пропуск.
