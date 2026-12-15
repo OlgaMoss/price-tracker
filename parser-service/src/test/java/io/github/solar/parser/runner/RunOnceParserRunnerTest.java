@@ -17,6 +17,7 @@ class RunOnceParserRunnerTest {
 	@ParameterizedTest(name = "{0}: exit code {6}")
 	@CsvSource({
 			"success,       3, 0, 0, 0, COMPLETED,     0",
+			"rateLimited, 1, 0, 1, 1, RATE_LIMITED, 1",
 			"onlySkipped,   0, 3, 0, 0, COMPLETED,     0",
 			"steamFailure,  2, 0, 1, 0, COMPLETED,     1",
 			"kafkaFailure,  1, 0, 1, 1, KAFKA_FAILURE, 1",
@@ -45,6 +46,7 @@ class RunOnceParserRunnerTest {
 	@ParameterizedTest
 	@CsvSource({
 			"STEAM,       2, 0, 1, 0, COMPLETED",
+			"RATE, 1, 0, 1, 1, RATE_LIMITED",
 			"KAFKA,       1, 1, 1, 1, KAFKA_FAILURE",
 			"INTERRUPTED, 0, 0, 0, 3, INTERRUPTED"
 	})

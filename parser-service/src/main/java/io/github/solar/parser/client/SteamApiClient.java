@@ -9,7 +9,6 @@ import io.github.solar.parser.exception.SteamApiException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
 import java.util.Optional;
@@ -22,7 +21,7 @@ import java.util.Optional;
 @RequiredArgsConstructor
 public class SteamApiClient {
 
-	private final RestClient restClient;
+	private final SteamHttpRetryExecutor retryExecutor;
 	private final ObjectMapper objectMapper;
 	private final SteamParserProperties properties;
 
@@ -38,10 +37,7 @@ public class SteamApiClient {
 				properties.getApiBaseUrl(), appId, properties.getCountryCode());
 
 		try {
-			String responseBody = restClient.get()
-					.uri(url)
-					.retrieve()
-					.body(String.class);
+			String responseBody = retryExecutor.get(url, appId);
 
 			return parseResponse(appId, responseBody);
 		} catch (RestClientException e) {

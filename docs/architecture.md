@@ -68,7 +68,7 @@ flowchart LR
 | `failed` | Техническая ошибка обработки начатой позиции |
 | `notProcessed` | Обработка позиции не началась из-за остановки обхода |
 
-HTTP-ошибка, некорректный JSON, отсутствие обязательных `data`/`steam_appid` при `success=true`
+Окончательная локальная HTTP-ошибка (кроме блокирующего cooldown), некорректный JSON, отсутствие обязательных `data`/`steam_appid` при `success=true`
 или неполная денежная цена дают `failed`, после чего сервис продолжает обход.
 Публикация Kafka обрабатывается отдельно: `PricePublishingException` останавливает обход
 с `stopReason=KAFKA_FAILURE`; текущая позиция становится `failed`, оставшиеся — `notProcessed`.
@@ -87,7 +87,7 @@ RunOnce использует этот результат для exit code: `0` �
 Scheduler после локальной ошибки Steam или отказа Kafka остаётся работающим;
 следующий запуск начинает полный обход с новым результатом и независимыми счётчиками.
 Расписание не меняется; подробности завершения процесса — в [режимах запуска](running.md).
-Прикладные retry, checkpoints и дедупликация между запусками не реализованы.
+HTTP retry реализован в SteamHttpRetryExecutor; checkpoints и дедупликация между запусками не реализованы.
 
 ## Контракт и идентичность товара
 
@@ -175,3 +175,47 @@ Producer-настройки в analytics YAML не означают реализ
 BUG-04 и FEAT-04 не блокируют описание текущего состояния. После их реализации документация
 обновляется вместе с соответствующими PR. В частности, только после FEAT-04 можно описывать
 историю всех уникальных корректных наблюдений, включая неизменные, поздние и конфликтующие.
+
+## Ограниченные HTTP retry Steam (FEAT-01)
+
+`SteamHttpRetryExecutor` повторяет только HTTP-операцию, включая получение тела:
+HTTP 429, 500, 502, 503, 504 и подтверждённые транспортные причины в цепочке:
+`ConnectException` (включая refused), `UnknownHostException`, `EOFException`,
+`HttpTimeoutException` (включая connect timeout), `SocketTimeoutException`,
+а также `SocketException` с подтверждённым сообщением `Connection reset`.
+TLS/certificate/hostname failures и неизвестные причины не повторяются.
+`UnknownHostException` не отличает временный DNS-отказ от постоянного: применяется
+тот же ограниченный budget. Ошибки URI, JSON, структуры и пустое тело не повторяются;
+`success=false` остаётся штатным пропуском. JSON parsing, mapper и Kafka вне retry и lock.
+
+Defaults `steam.parser.http`: connect-timeout `2s`, read-timeout `5s`.
+Defaults `steam.parser.retry`: max-attempts `3` (включая первую), max-elapsed-time `30s`,
+initial-backoff `1500ms`, multiplier `2`, max-backoff `6s`, jitter-factor `0.5`.
+Backoff растёт экспоненциально до cap, jitter уменьшает его максимум на 50%,
+но пауза не меньше initial-backoff. Budget включает lock, HTTP и паузы;
+перед каждой попыткой резервируется полный read-timeout. Это не hard real-time deadline JVM/OS.
+
+Для 429/503 учитывается Retry-After: целые секунды или HTTP-date. Отсутствующий,
+некорректный заголовок, ноль и прошедшая дата используют локальный backoff как минимум.
+Jitter и cap не сокращают корректную серверную паузу. Cooldown сохраняется даже
+после последней попытки; новое ограничение не сокращает оставшееся время.
+Операции одного executor сериализованы прерываемым ReentrantLock; ожидание lock
+ограничено budget. Локальный cooldown не координирует другие JVM и теряется при рестарте.
+
+Непомещающийся cooldown даёт `RATE_LIMITED`: если HTTP текущей позиции уже начат,
+она failed; иначе она и все следующие остаются notProcessed. Завершённые результаты
+сохраняются, сумма четырёх счётчиков равна размеру списка. Обычное исчерпание
+attempts/budget остаётся локальной failed с продолжением. Interruption имеет приоритет,
+сохраняет flag и cause. RunOnce возвращает 1; Scheduler остаётся работать и допускает
+следующий запуск с сохранённым cooldown того же executor.
+
+JDK transport запускается с `-Djdk.httpclient.redirects.retrylimit=1` (test и bootRun
+parser-service; для JAR флаг передаётся до `-jar`). Свойство JVM-wide, включая другие
+JDK HTTP clients и redirects; одна отправка подтверждена для EOF/reset на JDK 26.0.1,
+но не гарантируется универсально для всех протоколов и механизмов восстановления.
+
+Ограничение: timeout тела в JDK может выглядеть как `IOException: closed` без
+`HttpTimeoutException`. Такая неоднозначная цепочка автоматически не повторяется,
+пока нет отдельной подтверждённой временной причины. Произвольные IOException
+не объявляются timeout. Тесты реального transport проверяют завершение чтения,
+но не дают оснований расширять классификацию на все ошибки закрытого stream.

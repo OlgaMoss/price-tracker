@@ -154,7 +154,10 @@ class SteamPriceParsingInterruptionTest {
 			try {
 				var properties = properties();
 				properties.setApiBaseUrl("http://127.0.0.1:" + server.getAddress().getPort() + "/api/appdetails");
-				var client = new SteamApiClient(new ParserBeanConfig().steamRestClient(), new ObjectMapper(), properties);
+				var config = new ParserBeanConfig();
+				var restClient = config.steamRestClient(properties);
+				var client = new SteamApiClient(config.steamHttpRetryExecutor(restClient, properties),
+						new ObjectMapper(), properties);
 				var service = new SteamPriceParsingService(client, rawPriceProducer, properties);
 
 				// When — прерывание после получения запроса сервером и блокировки клиента

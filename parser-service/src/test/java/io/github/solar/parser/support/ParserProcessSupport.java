@@ -123,6 +123,7 @@ public final class ParserProcessSupport {
 			@Override
 			public Optional<SteamAppData> fetchAppDetails(int appId) {
 				if (appId == 570) {
+					if ("RATE".equals(scenario)) { throw new io.github.solar.parser.exception.SteamRateLimitedException(appId, true, new SteamApiException("rate")); }
 					if ("STEAM".equals(scenario)) {
 						throw new SteamApiException("Steam failure: appId=" + appId);
 					}
@@ -159,6 +160,7 @@ public final class ParserProcessSupport {
 			@Override
 			public Optional<SteamAppData> fetchAppDetails(int appId) {
 				requests.add(appId);
+				if ("RATE".equals(firstFailure) && requests.size() == 2) { throw new io.github.solar.parser.exception.SteamRateLimitedException(appId,true,new SteamApiException("rate")); }
 				if ("STEAM".equals(firstFailure) && requests.size() == 2) {
 					throw new SteamApiException("First run Steam failure: appId=" + appId);
 				}
