@@ -20,6 +20,16 @@ steam:
     kafka-topic: raw-prices
     request-delay-ms: 1500
     run-once: false
+    http:
+      connect-timeout: 2s
+      read-timeout: 5s
+    retry:
+      max-attempts: 3
+      max-elapsed-time: 30s
+      initial-backoff: 1500ms
+      multiplier: 2
+      max-backoff: 6s
+      jitter-factor: 0.5
     app-ids:
       - 220      # Half-Life 2
       - 570      # Dota 2

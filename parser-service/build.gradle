@@ -19,3 +19,12 @@ dependencies {
 	testImplementation 'org.testcontainers:kafka:1.20.4'
 	testImplementation 'org.testcontainers:junit-jupiter:1.20.4'
 }
+
+// Флаг передаётся при старте дочерних JVM, до инициализации JDK HTTP client.
+tasks.named('test') {
+	jvmArgs '-Djdk.httpclient.redirects.retrylimit=1'
+}
+
+tasks.named('bootRun') {
+	jvmArgs '-Djdk.httpclient.redirects.retrylimit=1'
+}

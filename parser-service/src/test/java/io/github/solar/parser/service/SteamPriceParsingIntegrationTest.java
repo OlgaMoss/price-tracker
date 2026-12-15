@@ -25,6 +25,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -98,6 +99,9 @@ class SteamPriceParsingIntegrationTest {
 	@Autowired
 	private ObjectMapper objectMapper;
 
+	@org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+	private io.github.solar.parser.kafka.RawPriceProducer rawPriceProducer;
+
 	private String topic;
 
 	/**
@@ -144,17 +148,21 @@ class SteamPriceParsingIntegrationTest {
 		// Given — WireMock разрешает корректные ответы только в порядке 220 → 570 → 730
 		createTopic(Map.of());
 		stubGame(220, "Game 220", 499, Scenario.STARTED, "first-done");
-		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("570"))
-				.inScenario(SCENARIO).whenScenarioStateIs("first-done").willSetStateTo("second-done")
-				.willReturn(aResponse().withStatus(503).withBody("Steam temporarily unavailable")));
+		for (int attempt = 0; attempt < 3; attempt++) {
+			String state = attempt == 0 ? "first-done" : "retry-" + attempt;
+			String nextState = attempt == 2 ? "second-done" : "retry-" + (attempt + 1);
+			wireMock.stubFor(get(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("570"))
+					.inScenario(SCENARIO).whenScenarioStateIs(state).willSetStateTo(nextState)
+					.willReturn(aResponse().withStatus(503).withBody("Steam temporarily unavailable")));
+		}
 		stubGame(730, "Game 730", 1299, "second-done", "done");
 
 		// When — вызывается точка входа одного обхода с реальными HTTP и Kafka, без моков компонентов
 		ParsingResult result = service.parseAndPublishAll();
 
-		// Then — ошибка локальна, счётчики точны, нет повторных запросов и записей Kafka
+		// Then — исчерпание HTTP retry локально, счётчики точны, повторных записей Kafka нет
 		assertThat(result).isEqualTo(new ParsingResult(2, 0, 1, 0, ParsingResult.StopReason.COMPLETED));
-		verifyRequests(1, 1, 1);
+		verifyRequests(1, 3, 1);
 		var records = readAllRecords(2);
 		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220", "steam-730");
 		assertMessage(records.get(0), 220, "Game 220", "4.99");
@@ -210,6 +218,51 @@ class SteamPriceParsingIntegrationTest {
 		var records = readAllRecords(1);
 		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220");
 		assertMessage(records.getFirst(), 220, "Game 220", "4.99");
+	}
+
+	/** Проверяет единственную публикацию после HTTP retry и отсутствие повторов при Kafka failure. */
+	@ParameterizedTest
+	@ValueSource(booleans = {false, true})
+	@Timeout(45)
+	void shouldPublishOnceAfterHttpRetry_WhenKafkaAcceptsOrRejects(boolean reject) throws Exception {
+		// Given — вторая игра возвращает временную ошибку, затем данные
+		createTopic(reject ? Map.of("max.message.bytes", "1024") : Map.of());
+		stubGame(220, "Game 220", 499, Scenario.STARTED, "first-done");
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("570"))
+				.inScenario(SCENARIO).whenScenarioStateIs("first-done").willSetStateTo("retry-done")
+				.willReturn(aResponse().withStatus(503)));
+		stubGame(570, reject ? "x".repeat(16384) : "Game 570", 999, "retry-done", "second-done");
+		stubGame(730, "Game 730", 1299, "second-done", "done");
+		// When — реальные HTTP и broker проходят через production-код
+		var result = service.parseAndPublishAll();
+		// Then — HTTP retry не повторяет публикации, отказ broker останавливает обход
+		assertThat(result).isEqualTo(reject
+				? new ParsingResult(1, 0, 1, 1, ParsingResult.StopReason.KAFKA_FAILURE)
+				: new ParsingResult(3, 0, 0, 0, ParsingResult.StopReason.COMPLETED));
+		verifyRequests(1, 2, reject ? 0 : 1);
+		org.mockito.Mockito.verify(rawPriceProducer, org.mockito.Mockito.times(reject ? 2 : 3))
+				.publish(org.mockito.ArgumentMatchers.any());
+		assertThat(readAllRecords(reject ? 1 : 3)).extracting(ConsumerRecord::key)
+				.containsExactlyElementsOf(reject ? List.of("steam-220") : List.of("steam-220", "steam-570", "steam-730"));
+	}
+
+	/** Проверяет точный частичный результат и сохранение Kafka-записи при блокирующем cooldown. */
+	@Test
+	@DirtiesContext
+	@Timeout(45)
+	void shouldKeepPublishedRecord_WhenRateLimitedStopsRun() throws Exception {
+		// Given — серверная пауза превышает budget
+		createTopic(Map.of());
+		stubGame(220, "Game 220", 499, Scenario.STARTED, "first-done");
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("570"))
+				.inScenario(SCENARIO).whenScenarioStateIs("first-done")
+				.willReturn(aResponse().withStatus(429).withHeader("Retry-After", "60")));
+		// When
+		var result = service.parseAndPublishAll();
+		// Then
+		assertThat(result).isEqualTo(new ParsingResult(1, 0, 1, 1, ParsingResult.StopReason.RATE_LIMITED));
+		verifyRequests(1, 1, 0);
+		assertThat(readAllRecords(1)).extracting(ConsumerRecord::key).containsExactly("steam-220");
 	}
 
 	private Admin admin() {

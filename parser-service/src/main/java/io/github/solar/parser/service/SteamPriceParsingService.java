@@ -6,6 +6,7 @@ import io.github.solar.parser.config.SteamParserProperties;
 import io.github.solar.parser.exception.IncompleteSteamPriceException;
 import io.github.solar.parser.exception.PricePublishingException;
 import io.github.solar.parser.exception.SteamApiException;
+import io.github.solar.parser.exception.SteamRateLimitedException;
 import io.github.solar.parser.kafka.RawPriceProducer;
 import io.github.solar.parser.mapper.SteamPriceMapper;
 import lombok.RequiredArgsConstructor;
@@ -32,7 +33,8 @@ public class SteamPriceParsingService {
 	/**
 	 * Последовательно обходит позиции списка, изолируя локальные ошибки игр.
 	 * Ошибки Steam и неполной цены учитываются как failed с продолжением; отказ публикации Kafka
-	 * или неожиданная ошибка останавливают обход. Прерывание сохраняет interrupt flag.
+	 * или неожиданная ошибка останавливают обход. Блокирующий cooldown Steam даёт RATE_LIMITED;
+	 * позиция без начатого HTTP-запроса остаётся notProcessed. Прерывание сохраняет interrupt flag.
 	 * Подтверждённые публикации не отменяются, каждая позиция обрабатывается не более одного раза.
 	 *
 	 * @return новый результат обхода с четырьмя счётчиками и причиной завершения
@@ -59,6 +61,12 @@ public class SteamPriceParsingService {
 					message = Optional.of(SteamPriceMapper.toProductPriceMessage(appData.get())
 							.orElseThrow(() -> new IncompleteSteamPriceException("Отсутствует steam_appid")));
 				}
+			} catch (SteamRateLimitedException e) {
+				log.error("Обход остановлен из-за cooldown Steam: appId={}, причина={}", appId, e.getMessage(), e);
+				if (isInterrupted(e)) {
+					return finish(published, skipped, failed + 1, appIds.size(), INTERRUPTED);
+				}
+				return finish(published, skipped, failed + (e.isRequestAttempted() ? 1 : 0), appIds.size(), RATE_LIMITED);
 			} catch (SteamApiException | IncompleteSteamPriceException e) {
 				failed++;
 				log.error("Ошибка получения или маппинга Steam: appId={}, причина={}", appId, e.getMessage(), e);

@@ -29,6 +29,8 @@ public class ParsingResult {
 		COMPLETED,
 		/** Получен окончательный отказ публикации Kafka. */
 		KAFKA_FAILURE,
+		/** Серверный cooldown после HTTP 429/503 не помещается в оставшийся HTTP retry budget. */
+		RATE_LIMITED,
 		/** Работа остановлена с сохранением interrupt flag. */
 		INTERRUPTED,
 		/** Работа остановлена из-за неожиданной ошибки выполнения. */

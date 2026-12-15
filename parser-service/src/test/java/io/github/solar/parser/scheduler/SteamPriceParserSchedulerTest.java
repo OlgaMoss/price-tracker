@@ -16,6 +16,7 @@ class SteamPriceParserSchedulerTest {
 	 */
 	@ParameterizedTest
 	@CsvSource(delimiter = '|', value = {
+			"RATE | 1 | 1 | RATE_LIMITED | [220, 570, 220, 570, 730] | [steam-220, steam-220, steam-570, steam-730]",
 			"STEAM | 2 | 0 | COMPLETED | [220, 570, 730, 220, 570, 730] | [steam-220, steam-730, steam-220, steam-570, steam-730]",
 			"KAFKA | 1 | 1 | KAFKA_FAILURE | [220, 570, 220, 570, 730] | [steam-220, steam-570, steam-220, steam-570, steam-730]"
 	})
