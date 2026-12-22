@@ -6,7 +6,6 @@ import io.github.solar.parser.dto.SteamPriceOverview;
 import io.github.solar.parser.exception.IncompleteSteamPriceException;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.Optional;
 
 /**
@@ -23,20 +22,34 @@ public final class SteamPriceMapper {
 	/**
 	 * Преобразует данные приложения Steam в сообщение для топика {@code raw-prices}.
 	 *
-	 * @param appData данные из Steam Store API
+	 * @param appData данные Steam и локальный контекст страны фактического запроса
 	 * @return сообщение о цене или пустой результат, если нет данных приложения или его ID
-	 * @throws IncompleteSteamPriceException если без явной бесплатности не получена денежная цена
+	 * @throws IncompleteSteamPriceException если отсутствует is_free либо неполна денежная цена или валюта
 	 */
 	public static Optional<ProductPriceMessage> toProductPriceMessage(SteamAppData appData) {
 		if (appData == null || appData.getSteamAppId() == null) {
 			return Optional.empty();
 		}
 
+		if (appData.getFree() == null) {
+			throw new IncompleteSteamPriceException("Отсутствует или равно null поле is_free");
+		}
 		BigDecimal price = resolvePrice(appData);
+		String currency = appData.getPriceOverview() == null ? null : appData.getPriceOverview().getCurrency();
+		if (currency == null && !appData.getFree()) {
+			throw new IncompleteSteamPriceException("Отсутствует или равно null поле price_overview.currency");
+		}
+		if (currency != null && !currency.matches("[A-Z]{3}")) {
+			throw new IncompleteSteamPriceException("Некорректное поле price_overview.currency");
+		}
 
 		int appId = appData.getSteamAppId();
 		return Optional.of(ProductPriceMessage.builder()
 				.externalId(EXTERNAL_ID_TEMPLATE.formatted(appId))
+				.schemaVersion(2)
+				.countryCode(appData.getCountryCode())
+				.currency(currency)
+				.isFree(appData.getFree())
 				.title(appData.getName())
 				.price(price)
 				.url(STEAM_STORE_URL_TEMPLATE.formatted(appId))
@@ -45,7 +58,7 @@ public final class SteamPriceMapper {
 
 	private static BigDecimal resolvePrice(SteamAppData appData) {
 		if (Boolean.TRUE.equals(appData.getFree())) {
-			return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+			return BigDecimal.ZERO.setScale(2);
 		}
 
 		SteamPriceOverview overview = appData.getPriceOverview();
@@ -56,7 +69,10 @@ public final class SteamPriceMapper {
 			throw new IncompleteSteamPriceException("Отсутствует или равно null поле price_overview.final");
 		}
 
-		// Steam возвращает цену в копейках — конвертируем в рубли
+		// Steam передаёт сотые доли денежной единицы; валюта сохраняется отдельно.
+		if (overview.getFinalPrice() < 0) {
+			throw new IncompleteSteamPriceException("Отрицательное поле price_overview.final");
+		}
 		return BigDecimal.valueOf(overview.getFinalPrice(), 2);
 	}
 }

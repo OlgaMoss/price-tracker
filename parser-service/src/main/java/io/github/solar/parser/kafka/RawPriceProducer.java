@@ -28,7 +28,7 @@ public class RawPriceProducer {
 	 */
 	public void publish(ProductPriceMessage message) {
 		try {
-			kafkaTemplate.send(properties.getKafkaTopic(), message.getExternalId(), message).get();
+			kafkaTemplate.send(properties.getKafkaTopic(), message.getExternalId() + ":" + message.getCountryCode(), message).get();
 			log.info("Цена опубликована в Kafka: topic={}, externalId={}, price={}",
 					properties.getKafkaTopic(), message.getExternalId(), message.getPrice());
 		} catch (InterruptedException e) {

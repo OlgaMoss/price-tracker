@@ -164,7 +164,7 @@ class SteamPriceParsingIntegrationTest {
 		assertThat(result).isEqualTo(new ParsingResult(2, 0, 1, 0, ParsingResult.StopReason.COMPLETED));
 		verifyRequests(1, 3, 1);
 		var records = readAllRecords(2);
-		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220", "steam-730");
+		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220:us", "steam-730:us");
 		assertMessage(records.get(0), 220, "Game 220", "4.99");
 		assertMessage(records.get(1), 730, "Game 730", "12.99");
 	}
@@ -191,7 +191,7 @@ class SteamPriceParsingIntegrationTest {
 		assertThat(result).isEqualTo(new ParsingResult(2, 0, 1, 0, ParsingResult.StopReason.COMPLETED));
 		verifyRequests(1, 1, 1);
 		var records = readAllRecords(2);
-		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220", "steam-730");
+		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220:us", "steam-730:us");
 		assertMessage(records.getFirst(), 220, "Game 220", "4.99");
 		assertMessage(records.get(1), 730, "Game 730", "12.99");
 	}
@@ -216,7 +216,7 @@ class SteamPriceParsingIntegrationTest {
 		assertThat(output.getAll()).contains("RecordTooLargeException");
 		verifyRequests(1, 1, 0);
 		var records = readAllRecords(1);
-		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220");
+		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220:us");
 		assertMessage(records.getFirst(), 220, "Game 220", "4.99");
 	}
 
@@ -243,7 +243,7 @@ class SteamPriceParsingIntegrationTest {
 		org.mockito.Mockito.verify(rawPriceProducer, org.mockito.Mockito.times(reject ? 2 : 3))
 				.publish(org.mockito.ArgumentMatchers.any());
 		assertThat(readAllRecords(reject ? 1 : 3)).extracting(ConsumerRecord::key)
-				.containsExactlyElementsOf(reject ? List.of("steam-220") : List.of("steam-220", "steam-570", "steam-730"));
+				.containsExactlyElementsOf(reject ? List.of("steam-220:us") : List.of("steam-220:us", "steam-570:us", "steam-730:us"));
 	}
 
 	/** Проверяет точный частичный результат и сохранение Kafka-записи при блокирующем cooldown. */
@@ -262,7 +262,7 @@ class SteamPriceParsingIntegrationTest {
 		// Then
 		assertThat(result).isEqualTo(new ParsingResult(1, 0, 1, 1, ParsingResult.StopReason.RATE_LIMITED));
 		verifyRequests(1, 1, 0);
-		assertThat(readAllRecords(1)).extracting(ConsumerRecord::key).containsExactly("steam-220");
+		assertThat(readAllRecords(1)).extracting(ConsumerRecord::key).containsExactly("steam-220:us");
 	}
 
 	private Admin admin() {
@@ -330,7 +330,8 @@ class SteamPriceParsingIntegrationTest {
 		assertThat(new String(record.headers().lastHeader("__TypeId__").value(), StandardCharsets.UTF_8))
 				.isEqualTo(ProductPriceMessage.class.getName());
 		assertThat(objectMapper.readValue(record.value(), ProductPriceMessage.class))
-				.isEqualTo(new ProductPriceMessage("steam-" + appId, title, new BigDecimal(price),
-						"https://store.steampowered.com/app/" + appId));
+				.isEqualTo(ProductPriceMessage.builder().externalId("steam-" + appId).title(title).price(new BigDecimal(price))
+						.url("https://store.steampowered.com/app/" + appId).schemaVersion(2)
+						.countryCode(properties.getCountryCode()).currency("USD").isFree(false).build());
 	}
 }

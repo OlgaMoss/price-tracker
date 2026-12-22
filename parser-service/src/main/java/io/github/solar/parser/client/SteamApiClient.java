@@ -33,13 +33,20 @@ public class SteamApiClient {
 	 * @throws SteamApiException при HTTP-ошибке, некорректном JSON или отсутствии обязательных данных ответа
 	 */
 	public Optional<SteamAppData> fetchAppDetails(int appId) {
+		String countryCode = properties.getCountryCode();
+		if (countryCode == null || !countryCode.matches("[a-z]{2}")) {
+			throw new SteamApiException("Некорректный countryCode для appId=" + appId);
+		}
 		String url = "%s?appids=%d&cc=%s&l=russian".formatted(
-				properties.getApiBaseUrl(), appId, properties.getCountryCode());
+				properties.getApiBaseUrl(), appId, countryCode);
 
 		try {
 			String responseBody = retryExecutor.get(url, appId);
 
-			return parseResponse(appId, responseBody);
+			return parseResponse(appId, responseBody).map(data -> {
+				data.setCountryCode(countryCode);
+				return data;
+			});
 		} catch (RestClientException e) {
 			throw new SteamApiException("Ошибка HTTP-запроса к Steam API для appId=" + appId, e);
 		}

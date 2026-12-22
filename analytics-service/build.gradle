@@ -6,11 +6,17 @@ plugins {
 dependencies {
 	implementation project(':common')
 	implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+	implementation 'org.springframework.boot:spring-boot-starter-flyway'
+	runtimeOnly 'org.flywaydb:flyway-database-postgresql'
 	implementation 'org.springframework.boot:spring-boot-starter-kafka'
 	implementation 'com.fasterxml.jackson.core:jackson-databind'
 	compileOnly 'org.projectlombok:lombok'
 	runtimeOnly 'org.postgresql:postgresql'
 	annotationProcessor 'org.projectlombok:lombok'
+	// Для сквозной проверки используем классы парсера без его web-приложения.
+	testImplementation(project(':parser-service')) { transitive = false }
+	testImplementation 'org.springframework:spring-web'
+	testImplementation 'org.wiremock:wiremock-standalone:3.13.1'
 	testImplementation 'org.springframework.boot:spring-boot-starter-data-jpa-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-kafka-test'
 	testImplementation 'org.springframework.boot:spring-boot-testcontainers'
