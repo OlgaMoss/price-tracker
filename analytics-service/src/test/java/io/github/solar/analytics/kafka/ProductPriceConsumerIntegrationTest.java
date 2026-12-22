@@ -76,8 +76,8 @@ class ProductPriceConsumerIntegrationTest {
         String group = "analytics-group-it";
         String externalId = "steam-routing-it";
         BigDecimal price = new BigDecimal("19.99");
-        ProductPriceMessage message = new ProductPriceMessage(
-                externalId, "Steam game", price, "https://example.com/game");
+        ProductPriceMessage message = ProductPriceMessage.builder().externalId(externalId).title("Steam game").price(price)
+                .url("https://example.com/game").schemaVersion(2).countryCode("ru").currency("RUB").isFree(false).build();
 
         try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG,
                 kafka.getBootstrapServers()))) {

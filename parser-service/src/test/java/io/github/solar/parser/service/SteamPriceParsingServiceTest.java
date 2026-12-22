@@ -366,6 +366,7 @@ class SteamPriceParsingServiceTest {
 	private static SteamAppData paidApp(int appId, String name, int finalCents) {
 		SteamPriceOverview overview = new SteamPriceOverview();
 		overview.setFinalPrice(finalCents);
+		overview.setCurrency("USD");
 
 		SteamAppData appData = new SteamAppData();
 		appData.setSteamAppId(appId);

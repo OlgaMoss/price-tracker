@@ -21,9 +21,10 @@ public final class ProductPriceMessageValidator {
 	 * Проверяет обязательность полей, ограничения хранения и точность цены без округления.
 	 *
 	 * @param message входящее сообщение о цене
+	 * @return проверенный контекст предложения
 	 * @throws InvalidProductPriceMessageException если сообщение нарушает правила входных данных
 	 */
-	public static void validate(ProductPriceMessage message) {
+	public static PriceContext validate(ProductPriceMessage message) {
 		if (message == null) {
 			throw new InvalidProductPriceMessageException("message", "сообщение обязательно");
 		}
@@ -32,6 +33,47 @@ public final class ProductPriceMessageValidator {
 		validateText("title", message.getTitle(), true, REQUIRED_TEXT_MAX_LENGTH);
 		validatePrice(message.getPrice());
 		validateText("url", message.getUrl(), false, URL_MAX_LENGTH);
+		return resolveContext(message);
+	}
+
+	/**
+	 * Проверяет контекст v2 либо возвращает переходный ru/RUB без изменения исходного DTO.
+	 * @param message сообщение после десериализации
+	 * @return страна, валюта и достоверная либо неизвестная бесплатность
+	 * @throws InvalidProductPriceMessageException при неполном или неподдерживаемом контексте
+	 */
+	public static PriceContext resolveContext(ProductPriceMessage message) {
+		if (message == null) {
+			throw new InvalidProductPriceMessageException("message", "сообщение обязательно");
+		}
+		if (message.isLegacy()) {
+			return new PriceContext("ru", "RUB", null);
+		}
+		if (!Integer.valueOf(2).equals(message.getSchemaVersion())) {
+			throw new InvalidProductPriceMessageException("schemaVersion", "требуется версия 2");
+		}
+		String country = message.getCountryCode();
+		if (country == null || !country.matches("[a-z]{2}")) {
+			throw new InvalidProductPriceMessageException("countryCode", "требуется двухбуквенный код в нижнем регистре");
+		}
+		if (message.getIsFree() == null) {
+			throw new InvalidProductPriceMessageException("isFree", "требуется явное true или false");
+		}
+		String currency = message.getCurrency();
+		if (currency == null && !message.getIsFree()) {
+			throw new InvalidProductPriceMessageException("currency", "валюта обязательна для платного наблюдения");
+		}
+		if (currency != null && !currency.matches("[A-Z]{3}")) {
+			throw new InvalidProductPriceMessageException("currency", "требуется трёхбуквенный код валюты Steam");
+		}
+		if (message.getIsFree() && (message.getPrice() == null || message.getPrice().signum() != 0)) {
+			throw new InvalidProductPriceMessageException("price", "бесплатное наблюдение требует цену 0.00");
+		}
+		return new PriceContext(country, currency, message.getIsFree());
+	}
+
+	/** Проверенный контекст контракта; null isFree означает неизвестную бесплатность legacy. */
+	public record PriceContext(String countryCode, String currency, Boolean isFree) {
 	}
 
 	private static void validateText(String field, String value, boolean required, int maxLength) {

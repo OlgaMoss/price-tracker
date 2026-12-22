@@ -54,7 +54,7 @@ class PriceAnalysisServiceValidationTest {
     void shouldRejectBeforeRepositoryAccess_WhenMessageIsInvalid(
             String scenario, ProductPriceMessage message, String field, boolean existingProduct) {
         // Given — поиск настроен для обеих ветвей, но валидация должна предотвратить сам вызов.
-        lenient().when(productRepository.findByExternalId(nullable(String.class)))
+        lenient().when(productRepository.findByExternalIdAndCountryCode(nullable(String.class), nullable(String.class)))
                 .thenReturn(existingProduct ? Optional.of(existingProduct()) : Optional.empty());
 
         // When — вызываем существующий публичный метод.
@@ -78,7 +78,7 @@ class PriceAnalysisServiceValidationTest {
         // Given — BigDecimal строится из строки без промежуточного double.
         ProductPriceMessage message = message("externalId", "steam-220");
         message.setPrice(new BigDecimal(price));
-        when(productRepository.findByExternalId(message.getExternalId()))
+        when(productRepository.findByExternalIdAndCountryCode(message.getExternalId(), "ru"))
                 .thenReturn(existingProduct ? Optional.of(existingProduct()) : Optional.empty());
         when(productRepository.save(any(Product.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
@@ -105,13 +105,13 @@ class PriceAnalysisServiceValidationTest {
         product.setCurrentPrice(new BigDecimal("12.34"));
         ProductPriceMessage message = message("externalId", "steam-220");
         message.setPrice(new BigDecimal("12.340"));
-        when(productRepository.findByExternalId(message.getExternalId())).thenReturn(Optional.of(product));
+        when(productRepository.findByExternalIdAndCountryCode(message.getExternalId(), "ru")).thenReturn(Optional.of(product));
 
         // When — сравниваем цены через публичный метод.
         priceAnalysisService.analyzePrice(message);
 
         // Then — происходит только поиск товара, без записи товара и истории.
-        verify(productRepository).findByExternalId(message.getExternalId());
+        verify(productRepository).findByExternalIdAndCountryCode(message.getExternalId(), "ru");
         org.mockito.Mockito.verifyNoMoreInteractions(productRepository);
         verifyNoInteractions(priceHistoryRepository);
         assertThat(product.getCurrentPrice()).isEqualTo(new BigDecimal("12.34"));
@@ -127,7 +127,7 @@ class PriceAnalysisServiceValidationTest {
         ProductPriceMessage message = message("externalId", "x".repeat(255));
         message.setTitle("t".repeat(255));
         message.setUrl(nullUrl ? null : "u".repeat(512));
-        when(productRepository.findByExternalId(message.getExternalId())).thenReturn(Optional.empty());
+        when(productRepository.findByExternalIdAndCountryCode(message.getExternalId(), "ru")).thenReturn(Optional.empty());
         when(productRepository.save(any(Product.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         // When — обрабатываем сообщение на разрешённых границах.
@@ -185,6 +185,7 @@ class PriceAnalysisServiceValidationTest {
     private static Product existingProduct() {
         return Product.builder()
                 .id(1L)
+                .countryCode("ru").currentCurrency("RUB").currentIsFree(null).currencySequence(1L)
                 .externalId("steam-220")
                 .title("Half-Life 2")
                 .currentPrice(new BigDecimal("19.99"))

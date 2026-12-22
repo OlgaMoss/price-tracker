@@ -45,9 +45,9 @@ flowchart LR
 | HTTP-запрос | [SteamApiClient.fetchAppDetails](../parser-service/src/main/java/io/github/solar/parser/client/SteamApiClient.java): GET `appdetails` с `appids`, `cc` (страна) и `l=russian`. [ParserBeanConfig](../parser-service/src/main/java/io/github/solar/parser/config/ParserBeanConfig.java) создаёт `RestClient` и `ObjectMapper` |
 | Обход | [SteamPriceParsingService.parseAndPublishAll](../parser-service/src/main/java/io/github/solar/parser/service/SteamPriceParsingService.java) последовательно обходит снимок настроенных `appIds`, выдерживает задержку между запросами и возвращает `ParsingResult`. Локальная ошибка игры не блокирует следующую; условия остановки описаны ниже |
 | Маппинг | [SteamPriceMapper.toProductPriceMessage](../parser-service/src/main/java/io/github/solar/parser/mapper/SteamPriceMapper.java) создаёт `steam-{appId}`, название, цену и URL магазина. При `is_free=true` цена `0.00`; отсутствие денежной цены без явной бесплатности вызывает `IncompleteSteamPriceException` и учитывается сервисом как `failed`. Иначе используется `BigDecimal.valueOf(finalPrice, 2)` |
-| Публикация | [RawPriceProducer.publish](../parser-service/src/main/java/io/github/solar/parser/kafka/RawPriceProducer.java) вызывает `KafkaTemplate.send(...).get()`. Ключ — `externalId`, топик из `steam.parser.kafka-topic`, по умолчанию `raw-prices` |
-| Потребление | [ProductPriceConsumer.listenProductPrices](../analytics-service/src/main/java/io/github/solar/analytics/kafka/ProductPriceConsumer.java) слушает топик из `analytics.kafka.raw-prices-topic` (по умолчанию `raw-prices`) в группе из `spring.kafka.consumer.group-id` (по умолчанию `analytics-group`); вызывает `PriceAnalysisService`, оборачивает ошибки в `KafkaMessageProcessingException` |
-| Хранение | [PriceAnalysisService.analyzePrice](../analytics-service/src/main/java/io/github/solar/analytics/service/PriceAnalysisService.java) имеет `@Transactional`. [ProductRepository](../analytics-service/src/main/java/io/github/solar/analytics/repository/ProductRepository.java) ищет по `externalId`; [PriceHistoryRepository](../analytics-service/src/main/java/io/github/solar/analytics/repository/PriceHistoryRepository.java) сохраняет историю |
+| Публикация | [RawPriceProducer.publish](../parser-service/src/main/java/io/github/solar/parser/kafka/RawPriceProducer.java) вызывает `KafkaTemplate.send(...).get()`. Ключ — `externalId:countryCode`, топик из `steam.parser.kafka-topic`, по умолчанию `raw-prices` |
+| Потребление | [ProductPriceConsumer.listenProductPrices](../analytics-service/src/main/java/io/github/solar/analytics/kafka/ProductPriceConsumer.java) слушает топик из `analytics.kafka.raw-prices-topic` (по умолчанию `raw-prices`) в группе из `spring.kafka.consumer.group-id` (по умолчанию `analytics-group`); вызывает `PriceAnalysisService`, пробрасывает ошибки валидации без изменения, остальные оборачивает в `KafkaMessageProcessingException` |
+| Хранение | [PriceAnalysisService.analyzePrice](../analytics-service/src/main/java/io/github/solar/analytics/service/PriceAnalysisService.java) имеет `@Transactional`. [ProductRepository](../analytics-service/src/main/java/io/github/solar/analytics/repository/ProductRepository.java) ищет по паре `externalId` и `countryCode`; [PriceHistoryRepository](../analytics-service/src/main/java/io/github/solar/analytics/repository/PriceHistoryRepository.java) сохраняет историю |
 
 Для переопределения маршрута передайте аргументы запуска analytics-service
 `--analytics.kafka.raw-prices-topic=raw-prices-dev` и
@@ -92,65 +92,77 @@ HTTP retry реализован в SteamHttpRetryExecutor; checkpoints и дед
 ## Контракт и идентичность товара
 
 [ProductPriceMessage](../common/src/main/java/io/github/solar/common/dto/ProductPriceMessage.java)
-содержит только `externalId`, `title`, `price` (`BigDecimal`), `url`.
-JSON producer/consumer настроены в [parser application.yaml](../parser-service/src/main/resources/application.yaml)
-и [analytics application.yaml](../analytics-service/src/main/resources/application.yaml).
+передаётся как JSON. Пример записи v2 для ключа `steam-220:ru` в `raw-prices` из [BUG-04](https://github.com/OlgaMoss/price-tracker/issues/12).
 
-Страна задаётся в HTTP-запросе, но не передаётся в Kafka и не хранится в БД.
-Поле `currency` есть в [SteamPriceOverview](../parser-service/src/main/java/io/github/solar/parser/dto/SteamPriceOverview.java),
-но маппер его игнорирует. Контракт не содержит явной бесплатности, `eventId` или времени наблюдения.
-[SteamAppData](../parser-service/src/main/java/io/github/solar/parser/dto/SteamAppData.java) использует
-`Boolean` для бесплатности, а `SteamPriceOverview` — `Integer` для конечной цены:
-отсутствие этих полей различается с явными false и нулём. Маппер отклоняет отсутствие денежной цены,
-если нет явного `is_free=true`. Полной проверки наблюдения, включая валюту и идентичность ответа, нет.
+```json
+{
+  "externalId": "steam-220",
+  "title": "Half-Life 2",
+  "price": 80.00,
+  "url": "https://store.steampowered.com/app/220",
+  "schemaVersion": 2,
+  "countryCode": "ru",
+  "currency": "RUB",
+  "isFree": false
+}
+```
 
-[Product](../analytics-service/src/main/java/io/github/solar/analytics/entity/Product.java)
-имеет уникальный `external_id`, построенный только по игре. Поэтому наблюдения одной игры
-из разных стран не изолированы и могут обновлять одну запись. Нельзя считать сохранённые
-суммы универсально рублёвыми: код масштабирует число на два знака, не сохраняя валюту.
-Комментарий про рубли в `SteamPriceMapper` не отражает это ограничение.
+- `externalId` идентифицирует игру. `countryCode` содержит две строчные латинские буквы.
+  Клиент один раз читает страну перед HTTP-запросом и передаёт то же значение в `cc` и в контекст ответа.
+  У одной игры могут одновременно существовать предложения `steam-220:ru` и `steam-220:us`.
+- Для платной игры `isFree=false`. Валюта берётся из `price_overview.currency` Steam и должна состоять
+  из трёх заглавных латинских букв. Страна не задаёт валюту. Конвертации нет.
+  Нулевая цена допустима и сохраняет явную платность.
+- При `is_free=true` маппер передаёт `isFree=true` и `price=0.00`. Без `price_overview` валюта равна
+  `null`. Пустая строка недопустима. Успешный ответ без `is_free` или без валюты платной игры
+  считается неполным и не публикуется.
+- Аналитика проверяет сообщение до поиска в БД. Для цены требуется точное представление в
+  `numeric(10,2)` от 0 до 99999999.99 без округления. Значение `12.340` допустимо, `12.345` отклоняется.
+- Legacy распознаётся только при отсутствии **всех четырёх** полей `schemaVersion`, `countryCode`,
+  `currency`, `isFree`. Jackson сохраняет сведения о присутствии поля, включая явный JSON `null`.
+  [Валидатор](../analytics-service/src/main/java/io/github/solar/analytics/validation/ProductPriceMessageValidator.java)
+  возвращает `PriceContext(ru, RUB, null)` для старых сообщений без изменения DTO.
+  Неизвестная версия, неполные обязательные поля v2 и явные null вместо обязательных значений
+  не получают legacy defaults. Старые поля также проходят проверку.
 
 ## Текущее состояние и история цен
 
-Правила задаёт [PriceAnalysisService](../analytics-service/src/main/java/io/github/solar/analytics/service/PriceAnalysisService.java):
-
-| Случай | Товар | История |
-| --- | --- | --- |
-| Первое значение | Создание через `ProductMapper` | Первая запись |
-| Уменьшение | Новая цена и `updatedAt`; лог о снижении | Новая запись |
-| Увеличение | Новая цена и `updatedAt` | Новая запись |
-| Численно равная цена | Без обновления | Без записи |
-
-Сравнение выполняется через `BigDecimal.compareTo` с `Product.currentPrice`,
-а не с историческим минимумом. Разница масштаба числа не считается изменением.
-Название и URL существующего товара при обработке сообщения не обновляются.
-
-[ProductMapper.toNewProduct](../analytics-service/src/main/java/io/github/solar/analytics/mapper/ProductMapper.java)
-и сервис используют `LocalDateTime.now()`. `updatedAt` отражает создание/изменение при обработке,
-а `checkedAt` истории — момент формирования исторической записи в аналитике.
-Это не время наблюдения Steam; явная UTC-семантика не задана.
-
 [Product](../analytics-service/src/main/java/io/github/solar/analytics/entity/Product.java)
-соответствует `products`, а [PriceHistory](../analytics-service/src/main/java/io/github/solar/analytics/entity/PriceHistory.java)
-— `price_history`: ID, ссылка на товар, цена и `checkedAt`. Обе цены имеют precision 10, scale 2.
-История индексирована по `product_id`; валюта и страна отсутствуют в обеих сущностях.
-Схема управляется `ddl-auto: update` в analytics YAML; версионированных миграций в репозитории нет.
+хранит уникальную пару `(external_id, country_code)`, текущие `current_price`, `current_currency`,
+`current_is_free`, `currency_sequence`. Валюта не входит в уникальность или Kafka key.
+[PriceHistory](../analytics-service/src/main/java/io/github/solar/analytics/entity/PriceHistory.java)
+связана с предложением через индексированный `product_id`. Каждая запись содержит собственные
+`price`, `currency`, `is_free`, `currency_sequence` и `checked_at`. Смена текущей валюты сохраняет прежние снимки.
 
-Это история первого значения и изменений, а не всех уникальных наблюдений.
-Пропуск равной цены не является дедупликацией событий. Позднее сообщение может изменить
-актуальную цену; повтор старого сообщения после изменения может создать новую запись.
-Четыре основных сценария отражены в [PriceAnalysisServiceTest](../analytics-service/src/test/java/io/github/solar/analytics/service/PriceAnalysisServiceTest.java);
-наличие тестов не означает, что они запускались при подготовке документации.
+| Наблюдение | Действие PriceAnalysisService |
+| --- | --- |
+| Первое для пары | Создать предложение и историю с последовательностью 1 |
+| Изменилась валюта, бесплатность или обе сразу | Увеличить номер на 1 и записать историю даже при той же сумме. Суммы не сравнивать |
+| Изменилась только сумма | Обновить предложение и записать историю с прежним номером |
+| Все три значения совпали | Пропустить запись. Масштаб BigDecimal не влияет на численное равенство |
+
+Снижение логируется только при уменьшении цены внутри одной последовательности с одинаковой
+известной валютой и явным `isFree=false` с обеих сторон.
+Для платных наблюдений 100 → 80 RUB, 5 → 4 USD, 70 RUB номера равны 1, 1, 2, 2, 3.
+Снижения возникают только при 100 → 80 и 5 → 4. Переходы `false → true`, `true → false`
+и `null → false` начинают новую последовательность. Для legacy бесплатность неизвестна при любой сумме.
+
+Название и URL при обновлении сохраняются. `updatedAt` и `checkedAt` формируются через
+`LocalDateTime.now()` во время обработки. Время наблюдения Steam и явная UTC-семантика отсутствуют.
+Данные принадлежат analytics-service. [Flyway](../analytics-service/src/main/resources/db/migration)
+создаёт исходную схему V1 и применяет V2 до проверки Hibernate `ddl-auto: validate`.
+Для существующей схемы обязателен [отдельный preflight и явный baseline](running.md#rollout-bug-04).
+Сквозной [тест](../analytics-service/src/test/java/io/github/solar/analytics/kafka/SteamPriceEndToEndTest.java)
+использует WireMock, Kafka и PostgreSQL.
 
 ## Снижения и границы надёжности
 
 В `PriceAnalysisService.updateExistingProduct` снижение только логируется; публикация
 в `price-drops` оставлена как TODO. `PriceDropEvent` и producer аналитики отсутствуют.
 Producer-настройки в analytics YAML не означают реализованную публикацию.
-Существующие JavaDoc про расчёт дельты и отчёты не подтверждают наличие таких функций.
 Примеры в стандартах `CLAUDE.md` и `.cursorrules` иллюстрируют оформление тестов.
 
-`RawPriceProducer` ждёт результат отправки и оборачивает ошибки в `PricePublishingException`.
+`RawPriceProducer` ждёт результат отправки и пробрасывает ошибки валидации без изменения, остальные оборачивает в `PricePublishingException`.
 При `InterruptedException` во время ожидания подтверждения producer восстанавливает interrupt flag
 и сохраняет исключение как cause. Оркестратор завершает такой обход с `stopReason=INTERRUPTED`,
 а не `KAFKA_FAILURE`: текущая публикация учитывается как `failed`, оставшиеся позиции — `notProcessed`.
@@ -169,12 +181,11 @@ Producer-настройки в analytics YAML не означают реализ
 | --- | --- |
 | `PriceDropEvent`, публикация `price-drops` | TODO в `PriceAnalysisService`; отправителя и класса события нет |
 | `notification-service`, Telegram / Email / Console | Архитектурный план; модуль, приложение и обработчики отсутствуют |
-| Страна, валюта и явная бесплатность в контракте/БД | [BUG-04](https://github.com/OlgaMoss/price-tracker/issues/12); текущие DTO и сущности этих атрибутов не сохраняют |
+| Дедупликация по `eventId` | [FEAT-03](https://github.com/OlgaMoss/price-tracker/issues/14). Повтор старого сообщения после изменения состояния может создать новую запись |
 | Все уникальные корректные наблюдения, `observedAt`/`processedAt`, защита от поздних и конкурентных обновлений | [FEAT-04](https://github.com/OlgaMoss/price-tracker/issues/16); текущие контракт и сервис этого не реализуют |
 
-BUG-04 и FEAT-04 не блокируют описание текущего состояния. После их реализации документация
-обновляется вместе с соответствующими PR. В частности, только после FEAT-04 можно описывать
-историю всех уникальных корректных наблюдений, включая неизменные, поздние и конфликтующие.
+До FEAT-04 порядок обработки определяет актуальное состояние. Позднее сообщение может изменить
+цену и переключить последовательность. Пропуск неизменного состояния не защищает от replay.
 
 ## Ограниченные HTTP retry Steam (FEAT-01)
 

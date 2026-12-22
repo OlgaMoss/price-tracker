@@ -36,10 +36,10 @@ class RawPriceProducerTest {
 	@Test
 	void shouldRestoreInterruptFlag_WhenConfirmationWaitIsInterrupted() throws Exception {
 		// Given — get выбрасывает InterruptedException с уже сброшенным interrupt flag
-		var message = ProductPriceMessage.builder().externalId("steam-220").build();
+		var message = ProductPriceMessage.builder().externalId("steam-220").schemaVersion(2).countryCode("ru").currency("RUB").isFree(false).build();
 		var producer = new RawPriceProducer(kafkaTemplate, new SteamParserProperties());
 		var interruption = new InterruptedException("Kafka confirmation interrupted");
-		when(kafkaTemplate.send("raw-prices", "steam-220", message)).thenReturn(confirmation);
+		when(kafkaTemplate.send("raw-prices", "steam-220:ru", message)).thenReturn(confirmation);
 		when(confirmation.get()).thenThrow(interruption);
 
 		try {
@@ -49,7 +49,7 @@ class RawPriceProducerTest {
 			// Then — flag восстановлен до передачи управления вызывающему коду
 			assertThat(error).isInstanceOf(PricePublishingException.class).hasCause(interruption);
 			assertThat(Thread.currentThread().isInterrupted()).isTrue();
-			verify(kafkaTemplate).send("raw-prices", "steam-220", message);
+			verify(kafkaTemplate).send("raw-prices", "steam-220:ru", message);
 		} finally {
 			// Прерывание тестового потока не должно влиять на следующие тесты JUnit.
 			Thread.interrupted();
@@ -62,10 +62,10 @@ class RawPriceProducerTest {
 	@Test
 	void shouldPreserveKafkaFailureWithoutInterrupt_WhenConfirmationFails() throws Exception {
 		// Given — подтверждение завершилось обычной технической ошибкой
-		var message = ProductPriceMessage.builder().externalId("steam-220").build();
+		var message = ProductPriceMessage.builder().externalId("steam-220").schemaVersion(2).countryCode("ru").currency("RUB").isFree(false).build();
 		var producer = new RawPriceProducer(kafkaTemplate, new SteamParserProperties());
 		var failure = new ExecutionException(new IllegalStateException("Kafka unavailable"));
-		when(kafkaTemplate.send("raw-prices", "steam-220", message)).thenReturn(confirmation);
+		when(kafkaTemplate.send("raw-prices", "steam-220:ru", message)).thenReturn(confirmation);
 		when(confirmation.get()).thenThrow(failure);
 
 		// When — публикация завершается ошибкой

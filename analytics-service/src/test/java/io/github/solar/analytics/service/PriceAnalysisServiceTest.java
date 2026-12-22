@@ -50,7 +50,7 @@ class PriceAnalysisServiceTest {
 	void shouldSaveProductAndHistory_WhenProductNotFound() {
 		// Given — подготовка данных и моков
 		ProductPriceMessage message = message(new BigDecimal("9.99"));
-		when(productRepository.findByExternalId(EXTERNAL_ID)).thenReturn(Optional.empty());
+		when(productRepository.findByExternalIdAndCountryCode(EXTERNAL_ID, "ru")).thenReturn(Optional.empty());
 		when(productRepository.save(any(Product.class))).thenAnswer(invocation -> {
 			Product product = invocation.getArgument(0);
 			product.setId(1L);
@@ -88,7 +88,7 @@ class PriceAnalysisServiceTest {
 		// Given — подготовка данных и моков
 		Product existingProduct = existingProduct(new BigDecimal("19.99"));
 		ProductPriceMessage message = message(new BigDecimal("9.99"));
-		when(productRepository.findByExternalId(EXTERNAL_ID)).thenReturn(Optional.of(existingProduct));
+		when(productRepository.findByExternalIdAndCountryCode(EXTERNAL_ID, "ru")).thenReturn(Optional.of(existingProduct));
 		when(productRepository.save(any(Product.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
 		// When — выполнение тестируемого действия
@@ -112,7 +112,7 @@ class PriceAnalysisServiceTest {
 		// Given — подготовка данных и моков
 		Product existingProduct = existingProduct(new BigDecimal("9.99"));
 		ProductPriceMessage message = message(new BigDecimal("9.99"));
-		when(productRepository.findByExternalId(EXTERNAL_ID)).thenReturn(Optional.of(existingProduct));
+		when(productRepository.findByExternalIdAndCountryCode(EXTERNAL_ID, "ru")).thenReturn(Optional.of(existingProduct));
 
 		// When — выполнение тестируемого действия
 		priceAnalysisService.analyzePrice(message);
@@ -130,7 +130,7 @@ class PriceAnalysisServiceTest {
 		// Given — подготовка данных и моков
 		Product existingProduct = existingProduct(new BigDecimal("9.99"));
 		ProductPriceMessage message = message(new BigDecimal("14.99"));
-		when(productRepository.findByExternalId(EXTERNAL_ID)).thenReturn(Optional.of(existingProduct));
+		when(productRepository.findByExternalIdAndCountryCode(EXTERNAL_ID, "ru")).thenReturn(Optional.of(existingProduct));
 		when(productRepository.save(any(Product.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
 		// When — выполнение тестируемого действия
@@ -158,6 +158,7 @@ class PriceAnalysisServiceTest {
 	private static Product existingProduct(BigDecimal currentPrice) {
 		return Product.builder()
 				.id(1L)
+				.countryCode("ru").currentCurrency("RUB").currentIsFree(null).currencySequence(1L)
 				.externalId(EXTERNAL_ID)
 				.title(TITLE)
 				.currentPrice(currentPrice)

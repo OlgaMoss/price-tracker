@@ -60,7 +60,7 @@ class ProductPriceListenerContainerTest {
         DataAccessResourceFailureException databaseFailure =
                 new DataAccessResourceFailureException("PostgreSQL unavailable");
         if (infrastructureFailure) {
-            when(products.findByExternalId("steam-220")).thenThrow(databaseFailure);
+            when(products.findByExternalIdAndCountryCode("steam-220", "ru")).thenThrow(databaseFailure);
         }
         ProductPriceMessage message = deserialize(
                 "{\"externalId\":\"steam-220\",\"title\":\"Half-Life 2\",\"price\":"

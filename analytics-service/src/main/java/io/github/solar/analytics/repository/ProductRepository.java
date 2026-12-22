@@ -13,4 +13,12 @@ import java.util.Optional;
 public interface ProductRepository extends JpaRepository<Product, Long> {
 
 	Optional<Product> findByExternalId(String externalId);
+
+	/**
+	 * Находит предложение по игре и стране.
+	 * @param externalId внешний идентификатор игры
+	 * @param countryCode страна фактического запроса Steam
+	 * @return предложение выбранной страны либо пустой результат
+	 */
+	Optional<Product> findByExternalIdAndCountryCode(String externalId, String countryCode);
 }

@@ -1,4 +1,6 @@
 dependencies {
+	// Аннотации Jackson описывают builder; runtime Jackson предоставляют оба сервиса.
+	compileOnly 'com.fasterxml.jackson.core:jackson-databind'
 	compileOnly 'org.projectlombok:lombok'
 	annotationProcessor 'org.projectlombok:lombok'
 }

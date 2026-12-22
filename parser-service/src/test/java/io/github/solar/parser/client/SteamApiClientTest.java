@@ -365,6 +365,27 @@ class SteamApiClientTest {
 		assertThat(result).isEmpty();
 	}
 
+	/** Проверяет снимок фактической страны, если конфигурация меняется после HTTP-ответа. */
+	@Test
+	void shouldPreserveRequestCountry_WhenConfigurationChangesDuringParsing() throws Exception {
+		// Given — ответ содержит полную цену, изменение настроек происходит только при разборе тела.
+		properties.setCountryCode("ru");
+		stubSuccessfulData("\"is_free\":false,\"price_overview\":{\"final\":499,\"currency\":\"USD\"}");
+		org.mockito.Mockito.doAnswer(call -> {
+			properties.setCountryCode("us");
+			return call.callRealMethod();
+		}).when(objectMapper).readTree(anyString());
+
+		// When
+		var data = steamApiClient.fetchAppDetails(220).orElseThrow();
+
+		// Then — cc подтверждается WireMock, контекст не перечитывается из изменённой конфигурации.
+		wireMock.verify(1, getRequestedFor(urlPathEqualTo("/api/appdetails"))
+				.withQueryParam("cc", com.github.tomakehurst.wiremock.client.WireMock.equalTo("ru")));
+		assertThat(properties.getCountryCode()).isEqualTo("us");
+		assertThat(data.getCountryCode()).isEqualTo("ru");
+	}
+
 	private void stubSuccessfulData(String properties) {
 		String body = "{\"220\":{\"success\":true,\"data\":{\"steam_appid\":220,"
 				+ properties + "}}}";

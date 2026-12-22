@@ -123,7 +123,7 @@ class SteamPriceMapperTest {
 	void shouldMapExplicitMonetaryPrice_WhenGameExplicitlyPaid(int finalValue, String expected) throws Exception {
 		// Given — синтетический ответ с явно переданной денежной ценой
 		SteamAppData data = new ObjectMapper().readValue(
-				"{\"steam_appid\":220,\"is_free\":false,\"price_overview\":{\"final\":" + finalValue + "}}",
+				"{\"steam_appid\":220,\"is_free\":false,\"price_overview\":{\"currency\":\"USD\",\"final\":" + finalValue + "}}",
 				SteamAppData.class);
 
 		// When — маппинг цены
