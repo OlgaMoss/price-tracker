@@ -65,10 +65,10 @@ class ProductJpaPostgresIntegrationTest {
         Structure first;
         List<Map<String, Object>> migrations;
         try (var context = start()) {
-            assertThat(context.getBean(Flyway.class).info().current().getVersion().getVersion()).isEqualTo("2");
+            assertThat(context.getBean(Flyway.class).info().current().getVersion().getVersion()).isEqualTo("3");
             assertThat(context.getBean(EntityManagerFactory.class).isOpen()).isTrue();
             assertThat(jdbc.queryForList("SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank", String.class))
-                    .containsExactly("1", "2");
+                    .containsExactly("1", "2", "3");
             assertUniquenessCatalog();
             first = structure();
             migrations = jdbc.queryForList("SELECT * FROM flyway_schema_history ORDER BY installed_rank");
@@ -185,7 +185,7 @@ class ProductJpaPostgresIntegrationTest {
             var product = context.getBean(ProductRepository.class).findByExternalIdAndCountryCode("steam-220", "ru").orElseThrow();
             var history = context.getBean(PriceHistoryRepository.class).findById(101L).orElseThrow();
             // Then
-            assertThat(context.getBean(Flyway.class).info().current().getVersion().getVersion()).isEqualTo("2");
+            assertThat(context.getBean(Flyway.class).info().current().getVersion().getVersion()).isEqualTo("3");
             assertThat(product.getId()).isEqualTo(41L);
             assertThat(product.getCurrentPrice()).isEqualByComparingTo("12.34");
             assertThat(product.getUpdatedAt()).isEqualTo(UPDATED);

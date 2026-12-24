@@ -5,6 +5,7 @@ import io.github.solar.analytics.exception.KafkaMessageProcessingException;
 import io.github.solar.analytics.repository.PriceHistoryRepository;
 import io.github.solar.analytics.repository.ProductRepository;
 import io.github.solar.analytics.service.PriceAnalysisService;
+import io.github.solar.analytics.service.PriceObservationRegistry;
 import io.github.solar.common.dto.ProductPriceMessage;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -31,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.github.solar.analytics.kafka.ProductPriceJsonTestSupport.deserialize;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -56,7 +58,9 @@ class ProductPriceListenerContainerTest {
         // Given — реальный сервис и production-метод; mock-репозиторий моделирует только отказ БД.
         ProductRepository products = mock(ProductRepository.class);
         PriceHistoryRepository history = mock(PriceHistoryRepository.class);
-        ProductPriceConsumer listener = new ProductPriceConsumer(new PriceAnalysisService(products, history));
+        var registry = mock(PriceObservationRegistry.class);
+        when(registry.registerIfNew(any(), any(), any())).thenReturn(true);
+        ProductPriceConsumer listener = new ProductPriceConsumer(new PriceAnalysisService(products, history, registry));
         DataAccessResourceFailureException databaseFailure =
                 new DataAccessResourceFailureException("PostgreSQL unavailable");
         if (infrastructureFailure) {
@@ -65,7 +69,7 @@ class ProductPriceListenerContainerTest {
         ProductPriceMessage message = deserialize(
                 "{\"externalId\":\"steam-220\",\"title\":\"Half-Life 2\",\"price\":"
                         + (infrastructureFailure ? "12.340" : "12.345") + "}");
-        Method method = ProductPriceConsumer.class.getMethod("listenProductPrices", ProductPriceMessage.class);
+        Method method = ProductPriceConsumer.class.getMethod("listenProductPrices", ConsumerRecord.class);
         String topic = "raw-prices-container-test";
         TopicPartition partition = new TopicPartition(topic, 0);
         MockConsumer<String, ProductPriceMessage> transport = new MockConsumer<>(OffsetResetStrategy.EARLIEST);

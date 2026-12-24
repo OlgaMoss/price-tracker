@@ -28,6 +28,16 @@ public final class ProductPriceJsonTestSupport {
      * @return DTO после фактического Kafka JsonDeserializer
      */
     public static ProductPriceMessage deserialize(String json) {
+        return deserialize(new RecordHeaders(), json.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Читает байты Kafka с фактическими заголовками записи и настройками consumer. */
+    static ProductPriceMessage deserialize(RecordHeaders headers, byte[] payload) {
+        return deserialize("raw-prices", headers, payload);
+    }
+
+    /** Передаёт фактический топик вместе с заголовками при проверке повторной доставки. */
+    static ProductPriceMessage deserialize(String topic, RecordHeaders headers, byte[] payload) {
         YamlPropertiesFactoryBean yaml = new YamlPropertiesFactoryBean();
         yaml.setResources(new ClassPathResource("application.yaml"));
         Properties properties = yaml.getObject();
@@ -44,7 +54,7 @@ public final class ProductPriceJsonTestSupport {
         });
         try (JsonDeserializer<ProductPriceMessage> deserializer = new JsonDeserializer<>()) {
             deserializer.configure(config, false);
-            return deserializer.deserialize("raw-prices", new RecordHeaders(), json.getBytes(StandardCharsets.UTF_8));
+            return deserializer.deserialize(topic, headers, payload);
         }
     }
 }

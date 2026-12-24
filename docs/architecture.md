@@ -37,7 +37,7 @@ flowchart LR
     Producer -->|ProductPriceMessage| Kafka["Kafka: raw-prices"]
     Kafka --> Consumer["ProductPriceConsumer"]
     Consumer --> Analysis["PriceAnalysisService"]
-    Analysis -->|JPA transaction| DB[("PostgreSQL: products, price_history")]
+    Analysis -->|JDBC + JPA| DB[("PostgreSQL: processed_price_messages, products, price_history")]
 ```
 
 | Этап | Реализация и подтверждение |
@@ -46,7 +46,7 @@ flowchart LR
 | Обход | [SteamPriceParsingService.parseAndPublishAll](../parser-service/src/main/java/io/github/solar/parser/service/SteamPriceParsingService.java) последовательно обходит снимок настроенных `appIds`, выдерживает задержку между запросами и возвращает `ParsingResult`. Локальная ошибка игры не блокирует следующую; условия остановки описаны ниже |
 | Маппинг | [SteamPriceMapper.toProductPriceMessage](../parser-service/src/main/java/io/github/solar/parser/mapper/SteamPriceMapper.java) создаёт `steam-{appId}`, название, цену и URL магазина. При `is_free=true` цена `0.00`; отсутствие денежной цены без явной бесплатности вызывает `IncompleteSteamPriceException` и учитывается сервисом как `failed`. Иначе используется `BigDecimal.valueOf(finalPrice, 2)` |
 | Публикация | [RawPriceProducer.publish](../parser-service/src/main/java/io/github/solar/parser/kafka/RawPriceProducer.java) вызывает `KafkaTemplate.send(...).get()`. Ключ — `externalId:countryCode`, топик из `steam.parser.kafka-topic`, по умолчанию `raw-prices` |
-| Потребление | [ProductPriceConsumer.listenProductPrices](../analytics-service/src/main/java/io/github/solar/analytics/kafka/ProductPriceConsumer.java) слушает топик из `analytics.kafka.raw-prices-topic` (по умолчанию `raw-prices`) в группе из `spring.kafka.consumer.group-id` (по умолчанию `analytics-group`); вызывает `PriceAnalysisService`, пробрасывает ошибки валидации без изменения, остальные оборачивает в `KafkaMessageProcessingException` |
+| Потребление | [ProductPriceConsumer.listenProductPrices](../analytics-service/src/main/java/io/github/solar/analytics/kafka/ProductPriceConsumer.java) слушает топик из `analytics.kafka.raw-prices-topic` (по умолчанию `raw-prices`) в группе из `spring.kafka.consumer.group-id` (по умолчанию `analytics-group`); передаёт фактические координаты в `PriceAnalysisService`. Ошибки валидации и конфликта содержимого пробрасывает напрямую, для остальных сохраняет причину в `KafkaMessageProcessingException` |
 | Хранение | [PriceAnalysisService.analyzePrice](../analytics-service/src/main/java/io/github/solar/analytics/service/PriceAnalysisService.java) имеет `@Transactional`. [ProductRepository](../analytics-service/src/main/java/io/github/solar/analytics/repository/ProductRepository.java) ищет по паре `externalId` и `countryCode`; [PriceHistoryRepository](../analytics-service/src/main/java/io/github/solar/analytics/repository/PriceHistoryRepository.java) сохраняет историю |
 
 Для переопределения маршрута передайте аргументы запуска analytics-service
@@ -87,23 +87,26 @@ RunOnce использует этот результат для exit code: `0` �
 Scheduler после локальной ошибки Steam или отказа Kafka остаётся работающим;
 следующий запуск начинает полный обход с новым результатом и независимыми счётчиками.
 Расписание не меняется; подробности завершения процесса — в [режимах запуска](running.md).
-HTTP retry реализован в SteamHttpRetryExecutor; checkpoints и дедупликация между запусками не реализованы.
+HTTP retry реализован в `SteamHttpRetryExecutor`. Parser не сохраняет прогресс обхода между запусками.
 
 ## Контракт и идентичность товара
 
 [ProductPriceMessage](../common/src/main/java/io/github/solar/common/dto/ProductPriceMessage.java)
-передаётся как JSON. Пример записи v2 для ключа `steam-220:ru` в `raw-prices` из [BUG-04](https://github.com/OlgaMoss/price-tracker/issues/12).
+передаётся как JSON. Parser публикует schema v3 с прежним ключом `externalId:countryCode`.
+Пример для ключа `steam-220:ru` в `raw-prices` совпадает с FP-01 из
+[эталонов v1](../analytics-service/src/test/resources/fingerprint-v1.tsv).
 
 ```json
 {
   "externalId": "steam-220",
-  "title": "Half-Life 2",
-  "price": 80.00,
-  "url": "https://store.steampowered.com/app/220",
-  "schemaVersion": 2,
   "countryCode": "ru",
+  "price": 12.34,
   "currency": "RUB",
-  "isFree": false
+  "isFree": false,
+  "title": "Game",
+  "url": "https://example.org/220",
+  "schemaVersion": 3,
+  "eventId": "b59c035d-a54d-44cc-bf30-70acd86be832"
 }
 ```
 
@@ -118,12 +121,79 @@ HTTP retry реализован в SteamHttpRetryExecutor; checkpoints и дед
   считается неполным и не публикуется.
 - Аналитика проверяет сообщение до поиска в БД. Для цены требуется точное представление в
   `numeric(10,2)` от 0 до 99999999.99 без округления. Значение `12.340` допустимо, `12.345` отклоняется.
-- Legacy распознаётся только при отсутствии **всех четырёх** полей `schemaVersion`, `countryCode`,
-  `currency`, `isFree`. Jackson сохраняет сведения о присутствии поля, включая явный JSON `null`.
+- Для v3 обязателен строковый `eventId` в формате UUID (8-4-4-4-12 шестнадцатеричных цифр, оба регистра).
+  Отсутствие, `null`, сокращённый или повреждённый UUID исключают обработку. Перехода на координаты нет.
+- В v2 действует контекст [BUG-04](https://github.com/OlgaMoss/price-tracker/issues/12)
+  с теми же правилами страны, валюты и бесплатности. В v2 и legacy любое присутствие `eventId`,
+  включая явный JSON `null`, запрещено.
+- Для legacy должны отсутствовать все пять полей `schemaVersion`, `countryCode`, `currency`, `isFree`, `eventId`.
+  Jackson различает отсутствие поля и явный `null`.
   [Валидатор](../analytics-service/src/main/java/io/github/solar/analytics/validation/ProductPriceMessageValidator.java)
-  возвращает `PriceContext(ru, RUB, null)` для старых сообщений без изменения DTO.
-  Неизвестная версия, неполные обязательные поля v2 и явные null вместо обязательных значений
-  не получают legacy defaults. Старые поля также проходят проверку.
+  возвращает `PriceContext(ru, RUB, null)` без изменения DTO. Неизвестная версия и неполный обязательный
+  контекст не получают legacy defaults. Старые бизнес-поля также проходят проверку.
+
+## Идентичность наблюдения и повторная доставка
+
+В [FEAT-03](https://github.com/OlgaMoss/price-tracker/issues/14) единица дедупликации — одно наблюдение.
+После успешного HTTP-запроса `SteamPriceMapper` один раз создаёт UUID при формировании корректного DTO.
+HTTP retry предшествует маппингу. `RawPriceProducer` отправляет готовое сообщение без замены UUID.
+При технической повторной отправке, в том числе после восстановления сохранённого DTO, нужно оставить
+исходный UUID. Parser не хранит очередь неотправленных DTO. Следующий опрос Steam, включая новый обход
+после рестарта parser, получает новый UUID даже при той же цене.
+
+| Формат | [ObservationIdentity](../analytics-service/src/main/java/io/github/solar/analytics/service/ObservationIdentity.java) | Граница защиты |
+| --- | --- | --- |
+| v3 | `EVENT(eventId)` | Смена ключа, топика или offset сохраняет идентичность. Публикация с новым UUID создаёт независимое наблюдение |
+| Legacy и v2 | `RECORD(originalTopic, originalPartition, originalOffset)` | Повторное чтение исходной записи сохраняет идентичность. Другой топик, раздел или offset дают новую тройку |
+
+Kafka key маршрутизирует предложение и не участвует в идентичности. При обычной доставке listener берёт
+координаты из `ConsumerRecord`. Произвольные headers, включая DLT headers, и поля payload их не заменяют.
+Для явного replay без UUID нужны полные доверенные исходные координаты. Подставлять вместо них координаты
+копии нельзя. Без исходной тройки такой replay следует отклонить. Доверенный путь replay ещё не реализован.
+
+### Fingerprint v1
+
+[PriceFingerprint](../analytics-service/src/main/java/io/github/solar/analytics/service/PriceFingerprint.java)
+считает SHA-256 по семи полям в порядке `externalId`, `countryCode`, `price`, `currency`, `isFree`, `title`, `url`.
+Страна, валюта и бесплатность берутся из проверенного контекста. До регистрации и вычисления отпечатка
+валидатор отклоняет непарные суррогаты UTF-16 в `externalId`, `title` и `url`, сохраняя допустимые пары и `?`.
+
+Перед каждым значением записывается знаковая четырёхбайтовая длина в байтах UTF-8 (big-endian),
+затем сами байты. Для `null` записывается только длина −1, для пустой строки — 0.
+Цена кодируется как `setScale(2, UNNECESSARY).toPlainString()`, без округления. Boolean задаётся
+строками `true` или `false`. Регистр, пробелы и Unicode сохраняются. В отпечаток не входят `eventId`,
+`schemaVersion`, дополнительные поля JSON, ключ, координаты, headers и время обработки.
+
+Для всех трёх форматов действует `fingerprint_version=1` независимо от версии Kafka schema.
+Кодирование и 17 эталонов v1 неизменны. Существующие маркеры не переводятся на новую версию автоматически.
+
+### Регистрация в PostgreSQL
+
+[Flyway V3](../analytics-service/src/main/resources/db/migration/V3__create_processed_price_messages.sql)
+создаёт `processed_price_messages`. CHECK допускает ровно одну форму идентичности — UUID `event_id`
+либо полную тройку с непустым `original_topic` и неотрицательными `original_partition`, `original_offset`.
+Для каждой формы есть отдельное UNIQUE. Обязательны `fingerprint` (bytea, CHECK на 32 байта),
+`fingerprint_version` и `processed_at` (timestamptz, время регистрации по часам БД). TTL и автоочистки нет.
+
+1. Публичный `analyzePrice` валидирует вход и определяет идентичность.
+   [Регистратор](../analytics-service/src/main/java/io/github/solar/analytics/service/PriceObservationRegistry.java)
+   в той же физической транзакции PostgreSQL выполняет через JDBC `INSERT ... ON CONFLICT ... DO NOTHING`
+   с точной целью конфликта для EVENT или RECORD.
+2. При вставке JPA применяет правила товара и истории. Маркер фиксируется даже при неизменной цене
+   без новой истории. Rollback отменяет новый маркер и все изменения. Повтор возможен в новой транзакции.
+3. При конкуренции за одну идентичность вставка ждёт исхода первой транзакции. После её rollback вставка
+   может пройти. После commit отдельный SELECT при **READ COMMITTED** видит сохранённый маркер.
+   Проверка версии предшествует сравнению отпечатков.
+
+| Результат | Поведение |
+| --- | --- |
+| Совпадают идентичность и fingerprint v1 | Успешный DUPLICATE без повторного применения правил и изменений маркера, товара или истории, даже после рестарта consumer и промежуточных событий |
+| Та же идентичность, другой отпечаток v1 | `EventContentConflictException` — постоянный конфликт содержимого |
+| Неизвестный алгоритм | `UnsupportedFingerprintVersionException` — возможная несовместимость deployment. Сравнение по другой версии исключено, маркер сохраняется |
+| Ошибка PostgreSQL или отсутствие ожидаемого маркера | Обработка завершается ошибкой с сохранением причины. При неизвестном исходе commit повторная доставка проверит фактически сохранённый маркер |
+
+Базовый поддерживаемый уровень — **READ COMMITTED**. При REPEATABLE READ и SERIALIZABLE возможен
+SQLSTATE `40001`. Транзакция откатывается, ошибка передаётся вызывающему коду. Собственного SQL retry нет.
 
 ## Текущее состояние и история цен
 
@@ -139,7 +209,7 @@ HTTP retry реализован в SteamHttpRetryExecutor; checkpoints и дед
 | Первое для пары | Создать предложение и историю с последовательностью 1 |
 | Изменилась валюта, бесплатность или обе сразу | Увеличить номер на 1 и записать историю даже при той же сумме. Суммы не сравнивать |
 | Изменилась только сумма | Обновить предложение и записать историю с прежним номером |
-| Все три значения совпали | Пропустить запись. Масштаб BigDecimal не влияет на численное равенство |
+| Все три значения совпали | Сохранить маркер нового наблюдения без новой истории. Масштаб BigDecimal не влияет на численное равенство |
 
 Снижение логируется только при уменьшении цены внутри одной последовательности с одинаковой
 известной валютой и явным `isFree=false` с обеих сторон.
@@ -150,8 +220,9 @@ HTTP retry реализован в SteamHttpRetryExecutor; checkpoints и дед
 Название и URL при обновлении сохраняются. `updatedAt` и `checkedAt` формируются через
 `LocalDateTime.now()` во время обработки. Время наблюдения Steam и явная UTC-семантика отсутствуют.
 Данные принадлежат analytics-service. [Flyway](../analytics-service/src/main/resources/db/migration)
-создаёт исходную схему V1 и применяет V2 до проверки Hibernate `ddl-auto: validate`.
-Для существующей схемы обязателен [отдельный preflight и явный baseline](running.md#rollout-bug-04).
+создаёт исходную схему V1, добавляет контекст предложения в V2 и маркеры в V3 до проверки Hibernate
+`ddl-auto: validate`. Для старой Hibernate-схемы без истории Flyway нужен
+[отдельный preflight и явный baseline](running.md#rollout-bug-04).
 Сквозной [тест](../analytics-service/src/test/java/io/github/solar/analytics/kafka/SteamPriceEndToEndTest.java)
 использует WireMock, Kafka и PostgreSQL.
 
@@ -162,18 +233,21 @@ HTTP retry реализован в SteamHttpRetryExecutor; checkpoints и дед
 Producer-настройки в analytics YAML не означают реализованную публикацию.
 Примеры в стандартах `CLAUDE.md` и `.cursorrules` иллюстрируют оформление тестов.
 
-`RawPriceProducer` ждёт результат отправки и пробрасывает ошибки валидации без изменения, остальные оборачивает в `PricePublishingException`.
+`RawPriceProducer` ждёт подтверждения отправки и оборачивает ошибки в `PricePublishingException`.
 При `InterruptedException` во время ожидания подтверждения producer восстанавливает interrupt flag
 и сохраняет исключение как cause. Оркестратор завершает такой обход с `stopReason=INTERRUPTED`,
 а не `KAFKA_FAILURE`: текущая публикация учитывается как `failed`, оставшиеся позиции — `notProcessed`.
 При прерывании межигровой задержки результаты завершённых позиций сохраняются.
-`PriceAnalysisService` объединяет запись товара и истории JPA-транзакцией.
-Эти механизмы не подтверждают атомарность PostgreSQL commit и Kafka offset commit.
-В исходниках нет прикладных outbox, дедупликации по событию, `@Version`, политики DLT/replay
-или согласованной политики восстановления. Поведение стандартных Kafka retry/ack зависит
-от библиотеки и окружения; сквозные гарантии exactly-once, отсутствия потерь и автоматического
-восстановления здесь не заявляются. `auto-offset-reset: earliest` в analytics YAML не является
-гарантией повторного чтения всех сообщений при каждом запуске.
+PostgreSQL commit и Kafka offset commit раздельны. При повторной доставке после сбоя между ними
+защиту обеспечивает сохранённый маркер. Сквозная гарантия exactly-once и автоматическое восстановление
+не заявлены. `auto-offset-reset: earliest` не гарантирует перечитывание всех записей при запуске.
+
+Разные наблюдения одного предложения могут конкурировать. При одновременном создании Product
+проигравшая транзакция может получить `23505` и откатиться целиком. При параллельной смене валюты
+два обработчика могут прочитать один исходный номер и оба увеличить его до одного и того же значения.
+Например, два перехода из RUB/1 дают USD/2 и EUR/2. Возможна потеря шага `currencySequence`
+даже при наличии обоих маркеров. Эти ограничения воспроизводит
+[PriceRegistrationAdversarialTest](../analytics-service/src/test/java/io/github/solar/analytics/service/PriceRegistrationAdversarialTest.java).
 
 ## Планы — не реализовано
 
@@ -181,11 +255,12 @@ Producer-настройки в analytics YAML не означают реализ
 | --- | --- |
 | `PriceDropEvent`, публикация `price-drops` | TODO в `PriceAnalysisService`; отправителя и класса события нет |
 | `notification-service`, Telegram / Email / Console | Архитектурный план; модуль, приложение и обработчики отсутствуют |
-| Дедупликация по `eventId` | [FEAT-03](https://github.com/OlgaMoss/price-tracker/issues/14). Повтор старого сообщения после изменения состояния может создать новую запись |
-| Все уникальные корректные наблюдения, `observedAt`/`processedAt`, защита от поздних и конкурентных обновлений | [FEAT-04](https://github.com/OlgaMoss/price-tracker/issues/16); текущие контракт и сервис этого не реализуют |
+| [FEAT-02](https://github.com/OlgaMoss/price-tracker/issues/15) | Retry в новой транзакции, recovery при несовместимости алгоритма и инфраструктурных сбоях, управление Kafka offset |
+| [FEAT-04](https://github.com/OlgaMoss/price-tracker/issues/16) | Порядок по `observedAt`, `@Version`, конкурентное создание и обновление Product и `currencySequence`, история всех уникальных корректных наблюдений и время обработки, schema v4 и отдельный fingerprint v2 |
+| FEAT-05 | Outbox-запись в общей транзакции с маркером, товаром и историей |
+| [FEAT-07](https://github.com/OlgaMoss/price-tracker/issues/18) | DLT, сохранение и доверенное извлечение исходной идентичности, явный replay |
 
-До FEAT-04 порядок обработки определяет актуальное состояние. Позднее сообщение может изменить
-цену и переключить последовательность. Пропуск неизменного состояния не защищает от replay.
+До FEAT-04 позднее уникальное наблюдение может изменить текущую цену и переключить последовательность.
 
 ## Ограниченные HTTP retry Steam (FEAT-01)
 
