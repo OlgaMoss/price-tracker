@@ -7,6 +7,7 @@ import io.github.solar.parser.exception.IncompleteSteamPriceException;
 
 import java.math.BigDecimal;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Маппер ответа Steam Store API в Kafka-сообщение {@link ProductPriceMessage}.
@@ -46,7 +47,8 @@ public final class SteamPriceMapper {
 		int appId = appData.getSteamAppId();
 		return Optional.of(ProductPriceMessage.builder()
 				.externalId(EXTERNAL_ID_TEMPLATE.formatted(appId))
-				.schemaVersion(2)
+				.schemaVersion(3)
+				.eventId(UUID.randomUUID())
 				.countryCode(appData.getCountryCode())
 				.currency(currency)
 				.isFree(appData.getFree())

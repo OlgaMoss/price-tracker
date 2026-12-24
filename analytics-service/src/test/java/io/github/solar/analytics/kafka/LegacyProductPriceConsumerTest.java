@@ -4,6 +4,8 @@ import io.github.solar.analytics.entity.Product;
 import io.github.solar.analytics.repository.ProductRepository;
 import io.github.solar.analytics.repository.PriceHistoryRepository;
 import io.github.solar.analytics.service.PriceAnalysisService;
+import io.github.solar.analytics.service.PriceObservationRegistry;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.Test;
 import io.github.solar.analytics.exception.InvalidProductPriceMessageException;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -30,14 +32,15 @@ class LegacyProductPriceConsumerTest {
                 + "\"schemaVersion\":2,\"countryCode\":\"ru\",\"currency\":\"RUB\"}");
         var products = mock(ProductRepository.class);
         var history = mock(PriceHistoryRepository.class);
-        var consumer = new ProductPriceConsumer(new PriceAnalysisService(products, history));
+        var registry = mock(PriceObservationRegistry.class);
+        var consumer = new ProductPriceConsumer(new PriceAnalysisService(products, history, registry));
         // When
-        Throwable failure = catchThrowable(() -> consumer.listenProductPrices(message));
+        Throwable failure = catchThrowable(() -> consumer.listenProductPrices(new ConsumerRecord<>("raw", 2, 17L, "key", message)));
         // Then
         org.junit.jupiter.api.Assertions.assertAll(
                 () -> assertThat(failure).isInstanceOfSatisfying(InvalidProductPriceMessageException.class,
                         error -> assertThat(error.getField()).isEqualTo("isFree")),
-                () -> verifyNoInteractions(products, history));
+                () -> verifyNoInteractions(registry, products, history));
     }
 
     /** Проверяет старый JSON, включая нулевую цену, до передачи сущности в репозиторий. */
@@ -49,11 +52,13 @@ class LegacyProductPriceConsumerTest {
                 + price + ",\"url\":\"https://store.steampowered.com/app/220\"}");
         var products = mock(ProductRepository.class);
         var history = mock(PriceHistoryRepository.class);
+        var registry = mock(PriceObservationRegistry.class);
+        when(registry.registerIfNew(any(), any(), any())).thenReturn(true);
         when(products.save(any(Product.class))).thenAnswer(call -> call.getArgument(0));
-        var consumer = new ProductPriceConsumer(new PriceAnalysisService(products, history));
+        var consumer = new ProductPriceConsumer(new PriceAnalysisService(products, history, registry));
 
         // When — используется настоящий consumer и бизнес-сервис, репозитории изолированы.
-        consumer.listenProductPrices(message);
+        consumer.listenProductPrices(new ConsumerRecord<>("raw", 2, 17L, "key", message));
 
         // Then — defaults действуют в сохраняемом состоянии, неизвестность не становится false.
         var captured = ArgumentCaptor.forClass(Product.class);

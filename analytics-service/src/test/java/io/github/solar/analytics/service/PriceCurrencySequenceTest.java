@@ -218,7 +218,7 @@ class PriceCurrencySequenceTest {
                 }
                 return org.mockito.Answers.RETURNS_DEFAULTS.answer(call);
             });
-            service = new PriceAnalysisService(productRepository, historyRepository);
+            service = new PriceAnalysisService(productRepository, historyRepository, mock(PriceObservationRegistry.class));
         }
 
         void accept(ProductPriceMessage message) {

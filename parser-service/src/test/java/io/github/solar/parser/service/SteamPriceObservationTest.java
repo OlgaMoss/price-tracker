@@ -79,7 +79,7 @@ class SteamPriceObservationTest {
                 () -> assertThat(second.path("countryCode").textValue()).isEqualTo("us"),
                 () -> assertThat(first.path("currency").textValue()).isEqualTo("USD"),
                 () -> assertThat(second.path("currency").textValue()).isEqualTo("USD"),
-                () -> assertThat(first.path("schemaVersion").intValue()).isEqualTo(2),
+                () -> assertThat(first.path("schemaVersion").intValue()).isEqualTo(3),
                 () -> assertThat(keys.getAllValues()).containsExactly("steam-220:ru", "steam-220:us"));
     }
 

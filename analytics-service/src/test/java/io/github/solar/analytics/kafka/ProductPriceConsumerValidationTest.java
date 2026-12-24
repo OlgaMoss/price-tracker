@@ -4,7 +4,9 @@ import io.github.solar.analytics.exception.InvalidProductPriceMessageException;
 import io.github.solar.analytics.repository.PriceHistoryRepository;
 import io.github.solar.analytics.repository.ProductRepository;
 import io.github.solar.analytics.service.PriceAnalysisService;
+import io.github.solar.analytics.service.PriceObservationRegistry;
 import io.github.solar.common.dto.ProductPriceMessage;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -34,10 +36,10 @@ class ProductPriceConsumerValidationTest {
         String field = nullMessage ? "message" : "price";
         InvalidProductPriceMessageException original =
                 new InvalidProductPriceMessageException(field, "контрольная причина отказа");
-        doThrow(original).when(service).analyzePrice(message);
+        doThrow(original).when(service).analyzePrice(message, "raw", 2, 17L);
 
         // When — ошибка пересекает границу listener.
-        Throwable failure = catchThrowable(() -> consumer.listenProductPrices(message));
+        Throwable failure = catchThrowable(() -> consumer.listenProductPrices(new ConsumerRecord<>("raw", 2, 17L, "key", message)));
 
         // Then — тип, поле, причина и идентичность объекта сохранены.
         assertThat(failure).isSameAs(original).hasMessage(field + ": контрольная причина отказа");
@@ -53,18 +55,19 @@ class ProductPriceConsumerValidationTest {
         // Given — реальный сервис использует mock-репозитории только как контроль отсутствия обращений.
         ProductRepository products = mock(ProductRepository.class);
         PriceHistoryRepository history = mock(PriceHistoryRepository.class);
-        ProductPriceConsumer consumer = new ProductPriceConsumer(new PriceAnalysisService(products, history));
+        var registry = mock(PriceObservationRegistry.class);
+        ProductPriceConsumer consumer = new ProductPriceConsumer(new PriceAnalysisService(products, history, registry));
         ProductPriceMessage message = nullMessage ? null : invalidPriceMessage();
 
         // When — проверяем null-сообщение либо цену, требующую округления.
-        Throwable failure = catchThrowable(() -> consumer.listenProductPrices(message));
+        Throwable failure = catchThrowable(() -> consumer.listenProductPrices(new ConsumerRecord<>("raw", 2, 17L, "key", message)));
 
         // Then — listener оставляет специализированный тип и понятную причину отказа.
         assertThat(failure).isInstanceOf(InvalidProductPriceMessageException.class);
         InvalidProductPriceMessageException validationFailure = (InvalidProductPriceMessageException) failure;
         assertThat(validationFailure.getField()).isEqualTo(nullMessage ? "message" : "price");
         assertThat(validationFailure).hasMessageContaining(nullMessage ? "сообщение обязательно" : "без округления");
-        verifyNoInteractions(products, history);
+        verifyNoInteractions(registry, products, history);
     }
 
     private static ProductPriceMessage invalidPriceMessage() {

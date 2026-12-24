@@ -37,7 +37,7 @@ public final class ProductPriceMessageValidator {
 	}
 
 	/**
-	 * Проверяет контекст v2 либо возвращает переходный ru/RUB без изменения исходного DTO.
+	 * Проверяет идентификатор и контекст v2/v3 либо возвращает переходный ru/RUB для legacy.
 	 * @param message сообщение после десериализации
 	 * @return страна, валюта и достоверная либо неизвестная бесплатность
 	 * @throws InvalidProductPriceMessageException при неполном или неподдерживаемом контексте
@@ -49,8 +49,19 @@ public final class ProductPriceMessageValidator {
 		if (message.isLegacy()) {
 			return new PriceContext("ru", "RUB", null);
 		}
-		if (!Integer.valueOf(2).equals(message.getSchemaVersion())) {
-			throw new InvalidProductPriceMessageException("schemaVersion", "требуется версия 2");
+		Integer version = message.getSchemaVersion();
+		if (version != null && version != 2 && version != 3) {
+			throw new InvalidProductPriceMessageException("schemaVersion", "поддерживаются версии 2 и 3");
+		}
+		if (Integer.valueOf(3).equals(version)) {
+			if (message.getEventId() == null) {
+				throw new InvalidProductPriceMessageException("eventId", "для версии 3 требуется UUID наблюдения");
+			}
+		} else if (message.isEventIdPresent() || message.getEventId() != null) {
+			throw new InvalidProductPriceMessageException("eventId", "поле допустимо только в версии 3");
+		}
+		if (version == null) {
+			throw new InvalidProductPriceMessageException("schemaVersion", "требуется версия 2 или 3");
 		}
 		String country = message.getCountryCode();
 		if (country == null || !country.matches("[a-z]{2}")) {
@@ -91,6 +102,10 @@ public final class ProductPriceMessageValidator {
 		}
 		if (value.indexOf('\0') >= 0) {
 			throw new InvalidProductPriceMessageException(field, "поле не должно содержать символ NUL");
+		}
+		// codePoints() объединяет корректные пары, оставляя в этом диапазоне только непарные суррогаты.
+		if (value.codePoints().anyMatch(cp -> cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE)) {
+			throw new InvalidProductPriceMessageException(field, "некорректная последовательность UTF-16");
 		}
 	}
 

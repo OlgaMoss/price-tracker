@@ -121,7 +121,7 @@ class ProductPriceMessageContractTest {
                 Arguments.of("\"isFree\":null", "schemaVersion"),
                 Arguments.of("\"countryCode\":null,\"currency\":null,\"isFree\":null", "schemaVersion"),
                 Arguments.of(PAID.replace("\"schemaVersion\":2", "\"schemaVersion\":1"), "schemaVersion"),
-                Arguments.of(PAID.replace("\"schemaVersion\":2", "\"schemaVersion\":3"), "schemaVersion"),
+                Arguments.of(PAID.replace("\"schemaVersion\":2", "\"schemaVersion\":99"), "schemaVersion"),
                 Arguments.of(PAID.replace("\"countryCode\":\"ru\",", ""), "countryCode"),
                 Arguments.of(PAID.replace("\"ru\"", "null"), "countryCode"),
                 Arguments.of(PAID.replace(",\"isFree\":false", ""), "isFree"),

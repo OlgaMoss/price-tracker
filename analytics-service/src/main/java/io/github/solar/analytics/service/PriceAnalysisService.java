@@ -26,16 +26,61 @@ public class PriceAnalysisService {
 
 	private final ProductRepository productRepository;
 	private final PriceHistoryRepository priceHistoryRepository;
+	private final PriceObservationRegistry registry;
 
 	/**
-	 * Анализирует входящее сообщение о цене: создаёт товар или обновляет существующий,
-	 * фиксирует историю при изменении цены, валюты или бесплатности.
+	 * Проверяет наблюдение и регистрирует его в одной транзакции с изменениями товара и истории.
+	 * Для v3 идентичность EVENT задаёт валидный eventId независимо от координат доставки.
+	 * Для legacy и v2 идентичность RECORD требует всех трёх исходных координат Kafka.
+	 * Совпадающий дубль (DUPLICATE) завершается успешно без повторного применения бизнес-правил.
 	 *
-	 * @param message сырое сообщение из топика {@code raw-prices}
+	 * @param message сообщение о цене из Kafka
+	 * @param topic непустое имя исходного топика для legacy и v2
+	 * @param partition неотрицательный номер исходного раздела для legacy и v2
+	 * @param offset неотрицательное смещение исходной записи для legacy и v2
+	 * @return идентичность как нового наблюдения, так и успешно распознанного дубля
+	 * @throws io.github.solar.analytics.exception.InvalidProductPriceMessageException при нарушении контракта
+	 *         сообщения или отсутствии корректных обязательных координат
+	 * @throws io.github.solar.analytics.exception.EventContentConflictException если для одной идентичности
+	 *         различается бизнес-содержимое
+	 * @throws io.github.solar.analytics.exception.UnsupportedFingerprintVersionException если версия
+	 *         отпечатка в маркере не поддерживается
+	 * @throws org.springframework.dao.DataAccessException при ошибке доступа к данным
+	 * @throws org.springframework.transaction.TransactionException при ошибке управления транзакцией
 	 */
 	@Transactional
-	public void analyzePrice(ProductPriceMessage message) {
+	public ObservationIdentity analyzePrice(ProductPriceMessage message, String topic, Integer partition, Long offset) {
 		PriceContext context = ProductPriceMessageValidator.validate(message);
+		ObservationIdentity identity = message.getEventId() != null
+				? new ObservationIdentity.Event(message.getEventId())
+				: new ObservationIdentity.Record(topic, partition, offset);
+		applyIfNew(identity, message, context);
+		return identity;
+	}
+
+	/**
+	 * Внутренний вызов без Kafka metadata. Для v3 регистрация обязательна и здесь.
+	 * Анализ legacy/v2 без координат неидемпотентен и предназначен для проверок бизнес-логики.
+	 * Kafka listener использует только публичный метод с координатами.
+	 */
+	@Transactional
+	void analyzePrice(ProductPriceMessage message) {
+		PriceContext context = ProductPriceMessageValidator.validate(message);
+		if (message.getEventId() == null) {
+			applyPrice(message, context);
+		} else {
+			applyIfNew(new ObservationIdentity.Event(message.getEventId()), message, context);
+		}
+	}
+
+	private void applyIfNew(ObservationIdentity identity, ProductPriceMessage message, PriceContext context) {
+		if (registry.registerIfNew(identity, message, context)) {
+			applyPrice(message, context);
+		}
+	}
+
+	/** Создаёт или обновляет предложение и фиксирует изменения в истории. */
+	private void applyPrice(ProductPriceMessage message, PriceContext context) {
 		log.info("Получены данные для анализа: externalId={}, country={}, price={}, currency={}",
 				message.getExternalId(), context.countryCode(), message.getPrice(), context.currency());
 

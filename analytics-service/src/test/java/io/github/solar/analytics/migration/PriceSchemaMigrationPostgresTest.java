@@ -56,7 +56,7 @@ class PriceSchemaMigrationPostgresTest {
         db.migrate();
         // Then
         assertThat(db.jdbc.queryForList("SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank", String.class))
-                .containsExactly("1", "2");
+                .containsExactly("1", "2", "3");
         assertNewCatalog();
         assertOfferUniquenessAndChecks();
     }

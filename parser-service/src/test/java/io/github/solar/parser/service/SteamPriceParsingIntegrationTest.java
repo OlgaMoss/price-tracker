@@ -4,7 +4,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import com.github.tomakehurst.wiremock.stubbing.Scenario;
 import io.github.solar.common.dto.ProductPriceMessage;
+import io.github.solar.parser.client.SteamApiClient;
+import io.github.solar.parser.config.ParserBeanConfig;
 import io.github.solar.parser.config.SteamParserProperties;
+import io.github.solar.parser.kafka.RawPriceProducer;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.NewTopic;
@@ -56,6 +59,9 @@ import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 /**
  * Проверяет полный путь HTTP → production-клиент и оркестратор → production producer → Kafka broker.
@@ -265,6 +271,153 @@ class SteamPriceParsingIntegrationTest {
 		assertThat(readAllRecords(1)).extracting(ConsumerRecord::key).containsExactly("steam-220:us");
 	}
 
+	/** INV-01. После 503 и успешного HTTP-ответа один готовый UUID доходит до брокера без замены. */
+	@Test
+	@Timeout(45)
+	void shouldPublishOneIdentifiedObservation_WhenSteamRetries503() throws Exception {
+		// Given
+		createTopic(Map.of());
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("220"))
+				.inScenario(SCENARIO).whenScenarioStateIs(Scenario.STARTED).willSetStateTo("retry")
+				.willReturn(aResponse().withStatus(503)));
+		stubGame(220, "Game 220", 499, "retry", "done");
+		var idsBeforePublish = new ArrayList<UUID>();
+		doAnswer(call -> {
+			idsBeforePublish.add(call.getArgument(0, ProductPriceMessage.class).getEventId());
+			return call.callRealMethod();
+		}).when(rawPriceProducer).publish(any());
+		var parser = newParser(List.of(220), rawPriceProducer);
+
+		// When
+		var result = parser.parseAndPublishAll();
+
+		// Then
+		assertThat(result).isEqualTo(new ParsingResult(1, 0, 0, 0, ParsingResult.StopReason.COMPLETED));
+		verifyRequests(2, 0, 0);
+		var record = readAllRecords(1).getFirst();
+		assertMessage(record, 220, "Game 220", "4.99");
+		assertThat(record.key()).isEqualTo("steam-220:us");
+		assertThat(idsBeforePublish).containsExactly(objectMapper.readValue(record.value(), ProductPriceMessage.class).getEventId());
+	}
+
+	/** INV-01. У платной игры нет валюты, поэтому наблюдение не передаётся даже в producer. */
+	@Test
+	@Timeout(45)
+	void shouldSkipObservationPublication_WhenSteamPriceIsIncomplete() throws Exception {
+		// Given
+		createTopic(Map.of());
+		wireMock.stubFor(get(urlPathEqualTo("/api/appdetails")).withQueryParam("appids", equalTo("220"))
+				.willReturn(aResponse().withStatus(200).withHeader("Content-Type", "application/json").withBody("""
+						{"220":{"success":true,"data":{"steam_appid":220,"name":"Game 220",
+						"is_free":false,"price_overview":{"final":499}}}}
+						""")));
+		var parser = newParser(List.of(220), rawPriceProducer);
+
+		// When
+		var result = parser.parseAndPublishAll();
+
+		// Then
+		assertThat(result).isEqualTo(new ParsingResult(0, 0, 1, 0, ParsingResult.StopReason.COMPLETED));
+		verifyRequests(1, 0, 0);
+		verifyNoInteractions(rawPriceProducer);
+		assertThat(readAllRecords(0)).isEmpty();
+	}
+
+	/** INV-01, INV-03. Две позиции одной игры в одном обходе дают два независимых наблюдения. */
+	@Test
+	@Timeout(45)
+	void shouldCreateDistinctObservations_WhenGameOccursTwiceInOneRun() throws Exception {
+		// Given
+		prepareIdenticalResponses();
+		var parser = newParser(List.of(220, 220), rawPriceProducer);
+
+		// When
+		var result = parser.parseAndPublishAll();
+
+		// Then
+		assertThat(result).isEqualTo(new ParsingResult(2, 0, 0, 0, ParsingResult.StopReason.COMPLETED));
+		assertIndependentObservations();
+	}
+
+	/** INV-03. Повтор обхода тем же экземпляром и новый экземпляр после рестарта заново опрашивают Steam. */
+	@ParameterizedTest(name = "restart = {0}")
+	@ValueSource(booleans = {false, true})
+	@Timeout(45)
+	void shouldCreateDistinctObservations_WhenParserRunsAgain(boolean restart) throws Exception {
+		// Given
+		prepareIdenticalResponses();
+		var parser = newParser(List.of(220), rawPriceProducer);
+
+		// When
+		var first = parser.parseAndPublishAll();
+		if (restart) {
+			parser = newParser(List.of(220), new RawPriceProducer(kafkaTemplate, properties));
+		}
+		var second = parser.parseAndPublishAll();
+
+		// Then
+		assertThat(first).isEqualTo(new ParsingResult(1, 0, 0, 0, ParsingResult.StopReason.COMPLETED));
+		assertThat(second).isEqualTo(first);
+		assertIndependentObservations();
+	}
+
+	/** INV-02. Восстановление сохранённых байтов и повторный publish обходятся без нового опроса. */
+	@Test
+	@Timeout(45)
+	void shouldRepublishSameObservation_WhenSavedMessageIsRestored() throws Exception {
+		// Given
+		createTopic(Map.of());
+		stubGame(220, "Game 220", 499, Scenario.STARTED, "done");
+		var parser = newParser(List.of(220), rawPriceProducer);
+		assertThat(parser.parseAndPublishAll().getPublished()).isOne();
+		var first = readAllRecords(1).getFirst();
+		assertMessage(first, 220, "Game 220", "4.99");
+
+		// When
+		var restored = objectMapper.readValue(first.value(), ProductPriceMessage.class);
+		rawPriceProducer.publish(restored);
+
+		// Then
+		verifyRequests(1, 0, 0);
+		var records = readAllRecords(2);
+		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220:us", "steam-220:us");
+		var second = records.get(1);
+		assertMessage(second, 220, "Game 220", "4.99");
+		assertThat(objectMapper.readTree(second.value())).isEqualTo(objectMapper.readTree(first.value()));
+	}
+
+	/** Создаёт отдельный оркестратор, клиент и HTTP retry executor без изменения общих настроек Spring. */
+	private SteamPriceParsingService newParser(List<Integer> ids, RawPriceProducer producer) {
+		var settings = new SteamParserProperties();
+		settings.setApiBaseUrl(wireMock.baseUrl() + "/api/appdetails");
+		settings.setCountryCode(properties.getCountryCode());
+		settings.setAppIds(ids);
+		settings.setRequestDelayMs(0);
+		var config = new ParserBeanConfig();
+		var executor = config.steamHttpRetryExecutor(config.steamRestClient(settings), settings);
+		return new SteamPriceParsingService(new SteamApiClient(executor, config.objectMapper(), settings), producer, settings);
+	}
+
+	/** Два отдельных HTTP-запроса возвращают одинаковые бизнес-поля. */
+	private void prepareIdenticalResponses() throws Exception {
+		createTopic(Map.of());
+		stubGame(220, "Game 220", 499, Scenario.STARTED, "again");
+		stubGame(220, "Game 220", 499, "again", "done");
+	}
+
+	/** Проверяет одинаковые ключи и бизнес-поля при различных UUID в фактических Kafka-записях. */
+	private void assertIndependentObservations() throws Exception {
+		verifyRequests(2, 0, 0);
+		var records = readAllRecords(2);
+		assertThat(records).extracting(ConsumerRecord::key).containsExactly("steam-220:us", "steam-220:us");
+		var ids = new ArrayList<UUID>();
+		for (var record : records) {
+			assertMessage(record, 220, "Game 220", "4.99");
+			ids.add(objectMapper.readValue(record.value(), ProductPriceMessage.class).getEventId());
+		}
+		assertThat(ids).doesNotContainNull().doesNotHaveDuplicates();
+	}
+
 	private Admin admin() {
 		return Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers(),
 				AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 5000, AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, 5000));
@@ -329,9 +482,10 @@ class SteamPriceParsingIntegrationTest {
 		assertThat(record.headers().lastHeader("__TypeId__")).isNotNull();
 		assertThat(new String(record.headers().lastHeader("__TypeId__").value(), StandardCharsets.UTF_8))
 				.isEqualTo(ProductPriceMessage.class.getName());
+		var eventId = UUID.fromString(objectMapper.readTree(record.value()).required("eventId").asText());
 		assertThat(objectMapper.readValue(record.value(), ProductPriceMessage.class))
 				.isEqualTo(ProductPriceMessage.builder().externalId("steam-" + appId).title(title).price(new BigDecimal(price))
-						.url("https://store.steampowered.com/app/" + appId).schemaVersion(2)
+						.url("https://store.steampowered.com/app/" + appId).schemaVersion(3).eventId(eventId)
 						.countryCode(properties.getCountryCode()).currency("USD").isFree(false).build());
 	}
 }

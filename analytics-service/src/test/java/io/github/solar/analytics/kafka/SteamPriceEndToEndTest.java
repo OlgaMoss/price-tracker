@@ -46,7 +46,7 @@ import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMoc
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Проверяет переход со старого ключа на v2 через HTTP, реальный брокер и PostgreSQL. */
+/** Проверяет переход со старого ключа на v3 через HTTP, реальный брокер и PostgreSQL. */
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers
@@ -80,7 +80,7 @@ class SteamPriceEndToEndTest {
 
     /** Проверяет границу backlog, смену ключа, состояние предложений и отказ неполному v2. */
     @Test
-    void shouldPreserveOfferHistory_WhenSwitchingFromLegacyToSteamV2(CapturedOutput output) throws Exception {
+    void shouldPreserveOfferHistory_WhenSwitchingFromLegacyToSteamV3(CapturedOutput output) throws Exception {
         // Given — в каждой partition есть старый JSON без заголовков типа и без полей v2.
         Map<String, Object> broker = Map.of("bootstrap.servers", kafka.getBootstrapServers());
         try (var admin = Admin.create(broker);
@@ -100,7 +100,7 @@ class SteamPriceEndToEndTest {
             var boundary = audit.endOffsets(PARTITIONS);
             assertThat(boundary).isEqualTo(Map.of(PARTITIONS.get(0), 1L, PARTITIONS.get(1), 1L));
 
-            // When — разрешаем v2 только после проверки offsets и committed-данных старого формата.
+            // When — разрешаем v3 только после проверки offsets и committed-данных старого формата.
             listeners.start();
             awaitOffsets(admin, boundary);
             assertOffer(220, "ru", "120.00", "RUB", null, 1);
@@ -162,7 +162,7 @@ class SteamPriceEndToEndTest {
         var record = records.iterator().next();
         assertThat(record.key()).isEqualTo("steam-" + id + ":" + country);
         var json = new ObjectMapper().readTree(record.value());
-        assertThat(json.required("schemaVersion").intValue()).isEqualTo(2);
+        assertThat(json.required("schemaVersion").intValue()).isEqualTo(3);
         assertThat(json.required("countryCode").textValue()).isEqualTo(country);
         assertThat(json.required("currency").textValue()).isEqualTo(currency);
         assertThat(json.required("isFree").isBoolean()).isTrue();

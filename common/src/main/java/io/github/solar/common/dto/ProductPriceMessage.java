@@ -2,6 +2,7 @@ package io.github.solar.common.dto;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
@@ -13,6 +14,8 @@ import lombok.NoArgsConstructor;
 import lombok.EqualsAndHashCode;
 
 import java.math.BigDecimal;
+import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Контракт raw-prices. Jackson builder сохраняет присутствие новых полей, включая явный null.
@@ -24,7 +27,7 @@ import java.math.BigDecimal;
 @Builder
 @JsonDeserialize(builder = ProductPriceMessage.ProductPriceMessageBuilder.class)
 @JsonIgnoreProperties(ignoreUnknown = true, value = {
-        "schemaVersionPresent", "countryCodePresent", "currencyPresent", "freePresent"
+        "schemaVersionPresent", "countryCodePresent", "currencyPresent", "freePresent", "eventIdPresent"
 })
 public class ProductPriceMessage {
 
@@ -36,6 +39,13 @@ public class ProductPriceMessage {
     private String countryCode;
     private String currency;
     private Boolean isFree;
+    // При сериализации v2 нельзя добавлять запрещённое поле eventId даже со значением null.
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private UUID eventId;
+
+    @JsonIgnore
+    @EqualsAndHashCode.Exclude
+    private boolean eventIdPresent;
 
     @JsonIgnore
     @EqualsAndHashCode.Exclude
@@ -56,16 +66,44 @@ public class ProductPriceMessage {
      */
     @JsonIgnore
     public boolean isLegacy() {
-        return !schemaVersionPresent && !countryCodePresent && !currencyPresent && !freePresent
+        return !eventIdPresent && eventId == null
+                && !schemaVersionPresent && !countryCodePresent && !currencyPresent && !freePresent
                 && schemaVersion == null && countryCode == null && currency == null && isFree == null;
     }
 
     /** Builder фиксирует вызов отдельно от значения: null не равен отсутствующему полю. */
     @JsonPOJOBuilder(withPrefix = "")
     @JsonIgnoreProperties(ignoreUnknown = true, value = {
-            "schemaVersionPresent", "countryCodePresent", "currencyPresent", "freePresent"
+            "schemaVersionPresent", "countryCodePresent", "currencyPresent", "freePresent", "eventIdPresent"
     })
     public static class ProductPriceMessageBuilder {
+
+        // Проверяем формат до UUID.fromString, поскольку его исключение может содержать исходную строку.
+        private static final Pattern UUID_PATTERN = Pattern.compile(
+                "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", Pattern.CASE_INSENSITIVE);
+
+        @JsonSetter("eventId")
+        private ProductPriceMessageBuilder readEventId(JsonNode value) {
+            String text = readText(value, "eventId");
+            if (text == null) {
+                return eventId(null);
+            }
+            if (!UUID_PATTERN.matcher(text).matches()) {
+                throw new IllegalArgumentException("eventId: требуется UUID в формате 8-4-4-4-12");
+            }
+            return eventId(UUID.fromString(text));
+        }
+
+        /**
+         * Фиксирует присутствие идентификатора независимо от его значения.
+         * @param value UUID наблюдения или явный null
+         * @return builder с отмеченным присутствием поля
+         */
+        public ProductPriceMessageBuilder eventId(UUID value) {
+            this.eventId = value;
+            this.eventIdPresent = true;
+            return this;
+        }
 
         // JsonNode не позволяет Jackson превратить 2.5 в 2, строку в boolean или число в строку.
         @JsonSetter("schemaVersion")
